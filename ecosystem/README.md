@@ -31,9 +31,11 @@ The smart-contract audit scope and the external KYC record are documented separa
 ## Official community channels
 
 - [Website](https://xitcoin.com)
-- [X / Twitter](https://x.com/xitcoin_xtc)
-- [Telegram](https://t.me/official_xitcoin)
-- [Discord](https://discord.gg/kcalbapp)
+- [X](https://x.com/xitchain)
+- [Telegram](https://t.me/xitchain)
+- [Discord](https://discord.gg/gZuJCmXH6y)
+- [LinkedIn](https://www.linkedin.com/showcase/xitchain/)
+- [Crypto-Only](https://crypto-only.org/@Xitcoin)
 - [GitHub](https://github.com/xitcoin-xtc)
 
 Only stable, verified channel URLs are recorded. Follower counts, member counts, scores and rankings are intentionally excluded because they change independently of this repository.
