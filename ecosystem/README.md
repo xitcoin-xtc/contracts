@@ -33,7 +33,7 @@ The smart-contract audit scope and the external KYC record are documented separa
 - [Website](https://xitcoin.com)
 - [X](https://x.com/xitchain)
 - [Telegram](https://t.me/xitchain)
-- [Discord](https://discord.gg/gZuJCmXH6y)
+- [Discord](https://discord.gg/xitchain)
 - [LinkedIn](https://www.linkedin.com/showcase/xitchain/)
 - [Crypto-Only](https://crypto-only.org/@Xitcoin)
 - [GitHub](https://github.com/xitcoin-xtc)
