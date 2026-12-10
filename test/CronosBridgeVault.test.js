@@ -1037,4 +1037,381 @@ describe('CronosBridgeVault', function () {
       );
     });
   });
+
+  describe('acceptance gaps', function () {
+    function limitsPayload(maximum, daily) {
+      return ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ['uint256', 'uint256'],
+          [maximum, daily]
+        )
+      );
+    }
+
+    async function releaseState(sourceBurnId, to = recipient.address) {
+      return {
+        vaultBalance: await token.balanceOf(await vault.getAddress()),
+        recipientBalance: await token.balanceOf(to),
+        releasedToday: await vault.releasedToday(),
+        releaseDay: await vault.releaseDay(),
+        processed: await vault.processedBurns(sourceBurnId),
+        governanceNonce: await vault.governanceNonce()
+      };
+    }
+
+    // Acceptance 12
+    describe('guardian powers', function () {
+      it('the guardian alone cannot resume a paused vault', async function () {
+        await vault.connect(guardian).pause();
+        const action = await vault.ACTION_RESUME();
+
+        await expect(
+          vault.connect(guardian).resume(0, await deadline(), [])
+        ).to.be.revertedWithCustomError(vault, 'InsufficientSignatures');
+
+        const guardianOnly = await signControl({ action, signers: [guardian] });
+        await expect(
+          vault.connect(guardian).resume(
+            guardianOnly.nonce,
+            guardianOnly.expiry,
+            guardianOnly.signatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'InsufficientSignatures');
+
+        const guardianPlusSigner = await signControl({
+          action,
+          signers: [guardian, signerOne]
+        });
+        await expect(
+          vault.connect(guardian).resume(
+            guardianPlusSigner.nonce,
+            guardianPlusSigner.expiry,
+            guardianPlusSigner.signatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'UnauthorizedSigner');
+
+        expect(await vault.paused()).to.equal(true);
+        expect(await vault.governanceNonce()).to.equal(0n);
+      });
+
+      it('the guardian cannot release collateral', async function () {
+        const sourceBurnId = ethers.id('guardian-release');
+        const amount = ethers.parseEther('10');
+        const before = await releaseState(sourceBurnId);
+
+        const guardianOnly = await signRelease({
+          sourceBurnId,
+          amount,
+          signers: [guardian]
+        });
+        await expect(
+          vault.connect(guardian).release(
+            sourceBurnId,
+            recipient.address,
+            amount,
+            1,
+            guardianOnly.expiry,
+            guardianOnly.signatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'InsufficientSignatures');
+
+        for (const signers of [[guardian, signerOne], [signerOne, guardian]]) {
+          const mixed = await signRelease({ sourceBurnId, amount, signers });
+          await expect(
+            vault.connect(guardian).release(
+              sourceBurnId,
+              recipient.address,
+              amount,
+              1,
+              mixed.expiry,
+              mixed.signatures
+            )
+          ).to.be.revertedWithCustomError(vault, 'UnauthorizedSigner');
+        }
+
+        expect(await releaseState(sourceBurnId)).to.deep.equal(before);
+      });
+
+      it('the guardian cannot change release or deposit limits', async function () {
+        const newMaximum = ethers.parseEther('140');
+        const newDaily = ethers.parseEther('140');
+
+        await expect(
+          vault.connect(guardian).updateLimits(newMaximum, newDaily, 0, await deadline(), [])
+        ).to.be.revertedWithCustomError(vault, 'InsufficientSignatures');
+
+        const guardianLimits = await signControl({
+          action: await vault.ACTION_UPDATE_LIMITS(),
+          payloadHash: limitsPayload(newMaximum, newDaily),
+          signers: [guardian, signerOne]
+        });
+        await expect(
+          vault.connect(guardian).updateLimits(
+            newMaximum,
+            newDaily,
+            guardianLimits.nonce,
+            guardianLimits.expiry,
+            guardianLimits.signatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'UnauthorizedSigner');
+
+        const guardianDepositLimits = await signControl({
+          action: await vault.ACTION_UPDATE_DEPOSIT_LIMITS(),
+          payloadHash: depositLimitsPayload(1n, 1n, 1n),
+          signers: [guardian, signerTwo]
+        });
+        await expect(
+          vault.connect(guardian).updateDepositLimits(
+            1n,
+            1n,
+            1n,
+            guardianDepositLimits.nonce,
+            guardianDepositLimits.expiry,
+            guardianDepositLimits.signatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'UnauthorizedSigner');
+
+        expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
+        expect(await vault.dailyReleaseLimit()).to.equal(dailyLimit);
+        expect(await vault.maxDepositAmount()).to.equal(maxDeposit);
+        expect(await vault.dailyDepositLimit()).to.equal(dailyDepositLimit);
+        expect(await vault.maxLockedAmount()).to.equal(maxLocked);
+        expect(await vault.governanceNonce()).to.equal(0n);
+      });
+    });
+
+    // Acceptance 11
+    describe('release while paused', function () {
+      it('rejects a valid release while paused and leaves balances and accounting unchanged', async function () {
+        const warmUpId = ethers.id('paused-warm-up');
+        await releaseSigned(warmUpId, ethers.parseEther('5'));
+
+        const sourceBurnId = ethers.id('paused-release');
+        const amount = ethers.parseEther('10');
+        const signed = await signRelease({ sourceBurnId, amount });
+
+        await vault.connect(guardian).pause();
+        const before = await releaseState(sourceBurnId);
+        expect(before.releasedToday).to.equal(ethers.parseEther('5'));
+
+        await expect(
+          vault.release(
+            sourceBurnId,
+            recipient.address,
+            amount,
+            1,
+            signed.expiry,
+            signed.signatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'EnforcedPause');
+
+        expect(await releaseState(sourceBurnId)).to.deep.equal(before);
+        expect(before.processed).to.equal(false);
+
+        // The same approval is still usable once quorum resumes the vault.
+        const resume = await signControl({ action: await vault.ACTION_RESUME() });
+        await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+        await vault.release(
+          sourceBurnId,
+          recipient.address,
+          amount,
+          1,
+          signed.expiry,
+          signed.signatures
+        );
+        expect(await vault.processedBurns(sourceBurnId)).to.equal(true);
+        expect(await token.balanceOf(recipient.address)).to.equal(
+          ethers.parseEther('15')
+        );
+      });
+    });
+
+    // Acceptance 6
+    describe('release approval binding', function () {
+      it('rejects an approval whose amount, recipient, burn id, deadline or chain id changed', async function () {
+        const sourceBurnId = ethers.id('binding-release');
+        const amount = ethers.parseEther('10');
+        const signed = await signRelease({ sourceBurnId, amount });
+        const before = await releaseState(sourceBurnId);
+        const outsiderBefore = await token.balanceOf(outsider.address);
+
+        const base = {
+          sourceBurnId,
+          to: recipient.address,
+          amount,
+          expiry: signed.expiry
+        };
+        const mutations = {
+          amount: { ...base, amount: amount + 1n },
+          recipient: { ...base, to: outsider.address },
+          burnId: { ...base, sourceBurnId: ethers.id('binding-release-other') },
+          deadline: { ...base, expiry: signed.expiry + 1n }
+        };
+        for (const [field, call] of Object.entries(mutations)) {
+          await expect(
+            vault.release(
+              call.sourceBurnId,
+              call.to,
+              call.amount,
+              1,
+              call.expiry,
+              signed.signatures
+            ),
+            field
+          ).to.be.revertedWithCustomError(vault, 'UnauthorizedSigner');
+        }
+
+        // Same fields, signed for another chain id.
+        const otherChain = { ...(await domain()), chainId: 1n };
+        expect(otherChain.chainId).to.not.equal(
+          (await ethers.provider.getNetwork()).chainId
+        );
+        const value = {
+          sourceBurnId,
+          recipient: recipient.address,
+          amount,
+          signerSetVersion: 1n,
+          deadline: signed.expiry
+        };
+        const otherChainSignatures = [
+          await signerOne.signTypedData(otherChain, releaseTypes, value),
+          await signerTwo.signTypedData(otherChain, releaseTypes, value)
+        ];
+        await expect(
+          vault.release(
+            sourceBurnId,
+            recipient.address,
+            amount,
+            1,
+            signed.expiry,
+            otherChainSignatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'UnauthorizedSigner');
+
+        expect(await releaseState(sourceBurnId)).to.deep.equal(before);
+        expect(await token.balanceOf(outsider.address)).to.equal(outsiderBefore);
+
+        // The untouched approval is still valid.
+        await vault.release(
+          sourceBurnId,
+          recipient.address,
+          amount,
+          1,
+          signed.expiry,
+          signed.signatures
+        );
+        expect(await token.balanceOf(recipient.address)).to.equal(amount);
+      });
+    });
+
+    // Acceptance 14
+    describe('governance nonce ordering', function () {
+      it('rejects a control action signed for a nonce ahead of the next one', async function () {
+        const newMaximum = ethers.parseEther('140');
+        const newDaily = ethers.parseEther('140');
+        const payloadHash = limitsPayload(newMaximum, newDaily);
+        const action = await vault.ACTION_UPDATE_LIMITS();
+
+        for (const skipped of [1n, 2n, 10n]) {
+          const ahead = await signControl({ action, payloadHash, nonce: skipped });
+          await expect(
+            vault.updateLimits(
+              newMaximum,
+              newDaily,
+              ahead.nonce,
+              ahead.expiry,
+              ahead.signatures
+            )
+          ).to.be.revertedWithCustomError(vault, 'InvalidNonce');
+        }
+        expect(await vault.governanceNonce()).to.equal(0n);
+        expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
+
+        // After nonce 0 is consumed, nonce 2 is still rejected; 1 is accepted.
+        await vault.connect(guardian).pause();
+        const resume = await signControl({ action: await vault.ACTION_RESUME() });
+        await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+        expect(await vault.governanceNonce()).to.equal(1n);
+
+        const skipOne = await signControl({ action, payloadHash, nonce: 2n });
+        await expect(
+          vault.updateLimits(
+            newMaximum,
+            newDaily,
+            skipOne.nonce,
+            skipOne.expiry,
+            skipOne.signatures
+          )
+        ).to.be.revertedWithCustomError(vault, 'InvalidNonce');
+
+        await vault.connect(guardian).pause();
+        const resumeAhead = await signControl({
+          action: await vault.ACTION_RESUME(),
+          nonce: 2n
+        });
+        await expect(
+          vault.resume(resumeAhead.nonce, resumeAhead.expiry, resumeAhead.signatures)
+        ).to.be.revertedWithCustomError(vault, 'InvalidNonce');
+        expect(await vault.paused()).to.equal(true);
+
+        const next = await signControl({ action, payloadHash, nonce: 1n });
+        await vault.updateLimits(
+          newMaximum,
+          newDaily,
+          next.nonce,
+          next.expiry,
+          next.signatures
+        );
+        expect(await vault.maxReleaseAmount()).to.equal(newMaximum);
+        expect(await vault.governanceNonce()).to.equal(2n);
+      });
+    });
+
+    // Acceptance 13
+    describe('deposits closed, releases open', function () {
+      it('releases a finalized burn while governance limits block every deposit', async function () {
+        // The vault has no route "enabled" flag. Deposits alone can be closed
+        // by a quorum update that sets the locked cap below the balance.
+        const sourceBurnId = ethers.id('finalized-before-close');
+        const amount = ethers.parseEther('10');
+        const signed = await signRelease({ sourceBurnId, amount });
+
+        const control = await signControl({
+          action: await vault.ACTION_UPDATE_DEPOSIT_LIMITS(),
+          payloadHash: depositLimitsPayload(1n, 1n, 1n)
+        });
+        await vault.updateDepositLimits(1n, 1n, 1n, control.nonce, control.expiry, control.signatures);
+
+        await token.connect(user).approve(await vault.getAddress(), maxDeposit);
+        await expect(
+          vault.connect(user).deposit(1n, recipient.address)
+        ).to.be.revertedWithCustomError(vault, 'LockedAmountCapExceeded');
+        await expect(
+          vault.connect(user).deposit(2n, recipient.address)
+        ).to.be.revertedWithCustomError(vault, 'DepositLimitExceeded');
+        expect(await vault.depositNonce()).to.equal(0n);
+
+        await expect(
+          vault.release(
+            sourceBurnId,
+            recipient.address,
+            amount,
+            1,
+            signed.expiry,
+            signed.signatures
+          )
+        )
+          .to.emit(vault, 'Released')
+          .withArgs(sourceBurnId, recipient.address, amount, 1n);
+        expect(await token.balanceOf(recipient.address)).to.equal(amount);
+      });
+
+      // Not enforced: pause() is the only guardian switch and it blocks
+      // deposit() and release() together (both are whenNotPaused). There is no
+      // route "enabled" flag or deposit-only pause, so a finalized burn cannot
+      // be released while the guardian has paused deposits. Closing deposits
+      // alone requires a quorum updateDepositLimits (covered above).
+      it.skip('releases a finalized burn while the guardian has paused deposits only', async function () {});
+    });
+  });
 });
