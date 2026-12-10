@@ -200,9 +200,12 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///         (`executeResume`) lifts the pause; meanwhile the quorum cannot
     ///         veto a recovery proposal.
     bool public pausedByGuardian;
-    /// @notice After a quorum veto, the recovery admin cannot propose again
-    ///         before this time (`recoveryDelay` after the veto).
+    /// @notice After a quorum veto or a guardian cancel, the recovery admin
+    ///         cannot propose again before this time (`recoveryDelay` later).
     uint256 public recoveryProposalBlockedUntil;
+    /// @dev End of the window after a quorum veto in which signer rotations
+    ///      and guardian changes stay blocked under a guardian pause.
+    uint256 private _vetoProtectionEnd;
     /// @dev Earliest time the recovery admin may cancel again, per control
     ///      action (zero: now).
     mapping(bytes32 action => uint256 availableAt)
@@ -582,12 +585,14 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice Allows the guardian to stop deposits and releases immediately.
     /// @dev Also accepted while the vault is paused for another reason (the
     ///      `startPaused` deployment), so that the guardian takes the pause
-    ///      over: only the guardian or a queued quorum resume lifts it, and
-    ///      the quorum veto on recovery is disabled.
+    ///      over: only the guardian or a quorum resume queued afterwards lifts
+    ///      it, and the quorum veto on recovery is disabled. A resume queued
+    ///      before the pause is cancelled.
     function pause() external {
         _onlyGuardian();
         if (pausedByGuardian) revert EnforcedPause();
         pausedByGuardian = true;
+        _dropResume(CancelReason.Guardian);
         if (!paused()) _pause();
         emit VaultPaused(msg.sender);
     }
@@ -925,13 +930,17 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///         quorum, for the case where two signer keys are lost.
     /// @dev Only `recoveryAdmin`. Executable by anyone after `recoveryDelay`,
     ///      within `QUEUE_GRACE_PERIOD`. The current quorum can veto it unless
-    ///      the guardian holds the pause, and a veto bars new proposals for
-    ///      `recoveryDelay`; the guardian can cancel at most one proposal per
-    ///      `2 * recoveryDelay` (reset when the guardian changes), so a hostile
-    ///      guardian can delay a recovery but not block it, and the proposal
-    ///      replaces that guardian. The recovery admin's own execution delay
-    ///      must be shorter than `recoveryDelay`. Against a compromised
-    ///      recovery admin, the defence is the quorum veto. A signer
+    ///      the guardian holds the pause. The guardian can cancel at most one
+    ///      proposal per `2 * recoveryDelay + limitIncreaseDelay` (reset when
+    ///      the guardian changes). A veto or a guardian cancel bars new
+    ///      proposals for `recoveryDelay`, so a proposal cannot follow a
+    ///      cancel at once; a proposal made within `limitIncreaseDelay` after
+    ///      that bar executes before the guardian may cancel again, so a
+    ///      hostile guardian can delay a recovery but not block it, and the
+    ///      proposal replaces that guardian. The recovery admin's own
+    ///      execution delay must be shorter than `limitIncreaseDelay`. Against
+    ///      a compromised recovery admin, the defences are the quorum veto and
+    ///      the guardian cancel. A signer
     ///      rotation executed in between voids it. A new proposal replaces the
     ///      previous one and restarts the delay.
     function proposeRecoveryRotation(
@@ -986,14 +995,17 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     }
 
     /// @notice Lets the guardian cancel a recovery proposal, at most once per
-    ///         `2 * recoveryDelay`.
+    ///         `2 * recoveryDelay + limitIncreaseDelay`. The recovery admin
+    ///         cannot propose again for `recoveryDelay`.
     function cancelRecoveryRotation() external {
         _onlyGuardian();
         if (!_recoveryQueue.slot.queued) revert NothingQueued();
         if (block.timestamp < guardianRecoveryCancelAvailableAt) {
             revert GuardianCancelLimitReached();
         }
-        guardianRecoveryCancelAvailableAt = block.timestamp + 2 * recoveryDelay;
+        guardianRecoveryCancelAvailableAt =
+            block.timestamp + 2 * recoveryDelay + limitIncreaseDelay;
+        recoveryProposalBlockedUntil = block.timestamp + recoveryDelay;
         _dropRecovery(CancelReason.Guardian);
     }
 
@@ -1025,6 +1037,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         );
         delete _recoveryQueue;
         recoveryProposalBlockedUntil = block.timestamp + recoveryDelay;
+        _vetoProtectionEnd =
+            block.timestamp + recoveryDelay + limitIncreaseDelay;
         emit RecoveryRotationVetoed(slot.id, consumedNonce);
     }
 
@@ -1171,7 +1185,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             slot.queued &&
             block.timestamp <= slot.executableAt + QUEUE_GRACE_PERIOD
         ) return true;
-        return block.timestamp < recoveryProposalBlockedUntil + limitIncreaseDelay;
+        return block.timestamp < _vetoProtectionEnd;
     }
 
     /// @notice Recovers an unrelated ERC-20 sent to the vault by mistake.
