@@ -30,11 +30,11 @@ The implementation address may change through the independently governed UUPS up
 - per-deposit, daily deposit and total locked limits cap what can be locked;
 - releases cannot exceed the vault's actual XTC balance;
 - deposits and releases reject the zero and conventional dead addresses, the vault itself and the canonical asset contract, the same rule the Xitcoin side applies;
-- the emergency guardian can pause immediately but cannot resume the vault;
+- the emergency guardian can pause immediately and lift its own pause (`unpause`); a quorum resume waits `limitIncreaseDelay` and the guardian or the recovery admin can cancel it;
 - the guardian, the signers and the recovery admin are always distinct: the guardian is never a signer or the recovery admin, and the recovery admin is never a signer, at deployment and after every change;
 - resumption, signer rotation, release and deposit limit changes, guardian changes and foreign-token rescue require signer quorum and a monotonic governance nonce;
-- a limit increase, a guardian change or a signer rotation approved by the quorum waits `limitIncreaseDelay` before anyone can execute it; the guardian can cancel a queued limit increase or signer rotation, and the recovery admin can cancel those and a queued guardian change; when a new guardian takes office every pending increase and rotation is dropped; decreases, `resume` and rescue apply at once;
-- if two signer keys are lost, the immutable `recoveryAdmin` can propose a new signer set and guardian that become executable after `recoveryDelay`; the current quorum can veto it and the guardian can cancel at most one proposal per `2 * recoveryDelay`; the recovery admin has no other power;
+- a limit increase, a guardian change, a signer rotation or a resume approved by the quorum waits `limitIncreaseDelay` before anyone can execute it; the guardian can cancel a queued limit increase, signer rotation or resume, and the recovery admin can cancel those and a queued guardian change, at most once per kind every `2 * limitIncreaseDelay`; when a new guardian takes office every pending increase and resume is dropped; decreases and rescue apply at once;
+- if two signer keys are lost, the immutable `recoveryAdmin` can propose a new signer set and guardian that become executable after `recoveryDelay`; the current quorum can veto it unless the guardian holds the pause, a veto bars new proposals for `recoveryDelay`, and the guardian can cancel at most one proposal per `2 * recoveryDelay`; the recovery admin has no other power;
 - `maxDepositAmount` never exceeds `maxReleaseAmount`, so any single deposit can be refunded without raising a limit;
 - no owner or administrative withdrawal of canonical XTC exists;
 - a quorum-controlled rescue is restricted to unrelated ERC-20 assets; it reverts if the vault's XTC balance changes, so a token address that shares XTC's balance ledger cannot be used to move XTC.
@@ -46,18 +46,20 @@ The signer service must approve a release only after independently confirming fi
 | Actor | Can | Cannot |
 |---|---|---|
 | Anyone | `deposit` while not paused and within the deposit limits; submit a `release` or control action that carries valid quorum signatures (the submitter is not part of what is signed) | Move canonical XTC out of the vault without a valid release approval |
-| Anyone | `executeLimitIncrease`, `executeDepositLimitIncrease`, `executeGuardianChange`, `executeSignerRotation`, `executeRecoveryRotation` once the delay has passed | Execute anything that was not queued by the quorum or proposed by the recovery admin, or before its delay |
-| Guardian | `pause` (stops `deposit` and `release` immediately); `cancelLimitIncrease`, `cancelDepositLimitIncrease`, `cancelSignerRotation`; `cancelRecoveryRotation` at most once per `2 * recoveryDelay` (allowance reset when the guardian changes) | Resume, change limits, rotate signers, replace itself, cancel its own replacement, block a recovery indefinitely, rescue tokens or move funds |
+| Anyone | `executeLimitIncrease`, `executeDepositLimitIncrease`, `executeGuardianChange`, `executeSignerRotation`, `executeResume`, `executeRecoveryRotation` once the delay has passed | Execute anything that was not queued by the quorum or proposed by the recovery admin, or before its delay |
+| Guardian | `pause` (stops `deposit` and `release` immediately) and `unpause`; `cancelLimitIncrease`, `cancelDepositLimitIncrease`, `cancelSignerRotation`, `cancelResume`; `cancelRecoveryRotation` at most once per `2 * recoveryDelay` (allowance reset when the guardian changes) | Change limits, rotate signers, replace itself, cancel its own replacement, block a recovery indefinitely, rescue tokens or move funds |
 | 2 of the 3 current signers | Approve `release`, `resume`, `rotateSigners`, `updateLimits` (release limits), `updateDepositLimits`, `changeGuardian`, `rescueForeignToken`, `vetoRecoveryRotation` | Rescue canonical XTC; raise a limit, replace the guardian or rotate the signers before the delay; reuse an approval after its nonce, signer-set version or deadline has passed |
-| Recovery admin | `proposeRecoveryRotation`; cancel-only: `cancelLimitIncrease`, `cancelDepositLimitIncrease`, `cancelSignerRotation`, `cancelGuardianChange` | Release, pause, resume, queue or approve anything, change limits, rescue tokens, execute its proposal early, become a signer or the guardian |
+| Recovery admin | `proposeRecoveryRotation` (not within `recoveryDelay` after a veto); cancel-only, at most once per kind every `2 * limitIncreaseDelay`: `cancelLimitIncrease`, `cancelDepositLimitIncrease`, `cancelSignerRotation`, `cancelGuardianChange`, `cancelResume` | Release, pause, resume, queue or approve anything, change limits, rescue tokens, execute its proposal early, become a signer or the guardian |
 
-Control actions other than `resume` are accepted whether or not the vault is paused; `resume` requires the paused state. Resumption, decreases and foreign-token rescue take effect in the transaction that executes them. Limit increases, guardian changes and signer rotations are queued (see [Delays](#delays)).
+Control actions other than `resume` are accepted whether or not the vault is paused; `resume` requires the paused state. Decreases and foreign-token rescue take effect in the transaction that executes them. Limit increases, guardian changes, signer rotations and resumes are queued (see [Delays](#delays)).
 
-Stolen keys are contained, not prevented. Two stolen signer keys can still release up to the limits in force each day, resume after a pause (deliberately not delayed, for availability) and veto a recovery proposal. They cannot raise a limit, replace the guardian or rotate the signers without a full `limitIncreaseDelay` during which the guardian and the recovery admin can cancel (see [Containing two stolen keys](#containing-two-stolen-keys)). Recovery covers lost keys, not stolen ones. The remaining options are described in [`GOVERNANCE_PROPOSAL.md`](GOVERNANCE_PROPOSAL.md).
+Stolen keys are contained, not prevented. Two stolen signer keys can still release up to the limits in force until the guardian pauses. They cannot lift the guardian's pause, raise a limit, replace the guardian or rotate the signers without a full `limitIncreaseDelay` during which the guardian and the recovery admin can cancel, and while the guardian holds the pause they cannot veto a recovery proposal (see [Containing two stolen keys](#containing-two-stolen-keys)). Recovery covers lost keys, not stolen ones. The remaining options are described in [`GOVERNANCE_PROPOSAL.md`](GOVERNANCE_PROPOSAL.md).
 
 ### Pause scope
 
-`pause` stops `deposit`, `release`, `executeLimitIncrease` and `executeDepositLimitIncrease` together. This is deliberate: the guardian pauses when it suspects that the signers, the relayer or the Xitcoin side are wrong, and in each of those cases neither direction can be trusted. Releases could pay out on false burn records, and deposits could lock XTC that the chain would never mint or that a later incident response would have to refund. A single switch is also easier to reason about and to monitor. Signer rotations, recovery, guardian changes and limit decreases still work (and execute) while paused, so the vault can be repaired before the quorum resumes it.
+`pause` stops `deposit`, `release`, `executeLimitIncrease` and `executeDepositLimitIncrease` together. This is deliberate: the guardian pauses when it suspects that the signers, the relayer or the Xitcoin side are wrong, and in each of those cases neither direction can be trusted. Releases could pay out on false burn records, and deposits could lock XTC that the chain would never mint or that a later incident response would have to refund. A single switch is also easier to reason about and to monitor. Signer rotations, recovery, guardian changes and limit decreases still work (and execute) while paused, so the vault can be repaired before it resumes.
+
+Only the guardian (`unpause`, immediate) or a queued quorum resume (`resume`, then `executeResume` after `limitIncreaseDelay`) lifts a pause. An honest quorum and an honest guardian keep full availability: the guardian unpauses. A hostile guardian cannot freeze the vault for good: the quorum replaces it with a delayed guardian change, which executes while paused, or the recovery admin proposes a recovery with a new guardian. `pausedByGuardian` is true while the guardian holds the pause; a vault deployed paused (`startPaused`) is not held by the guardian until the guardian calls `pause`, which it may do while already paused.
 
 ### What each signature binds
 
@@ -128,9 +130,9 @@ The contract cannot read the chain's configuration; keeping these values consist
 
 ### Queue rules
 
-There is one queue slot per kind: release limits, deposit limits, guardian change, signer rotation and recovery. Anyone can execute a queued entry with the id that queued it (the governance nonce consumed by the approval, or the recovery proposal id). Execution reverts unless something is queued (`NothingQueued`), the id matches (`QueuedNonceMismatch`), the delay has passed (`QueueDelayNotElapsed`) and the `QUEUE_GRACE_PERIOD` of 14 days after `executableAt` has not (`QueuedActionExpired`). Execution never consumes a governance nonce. A later approval of the same kind replaces the queued entry.
+There is one queue slot per kind: release limits, deposit limits, guardian change, signer rotation, resume and recovery. Anyone can execute a queued entry with the id that queued it (the governance nonce consumed by the approval, or the recovery proposal id). Execution reverts unless something is queued (`NothingQueued`), the id matches (`QueuedNonceMismatch`), the delay has passed (`QueueDelayNotElapsed`) and the `QUEUE_GRACE_PERIOD` of 14 days after `executableAt` has not (`QueuedActionExpired`). Execution never consumes a governance nonce. A later approval of the same kind replaces the queued entry.
 
-Every signer-set change (executed rotation or recovery) removes all queued entries, because they were approved or proposed under the previous set. The views `queuedReleaseLimits`, `queuedDepositLimits`, `queuedGuardianChange`, `queuedSignerRotation` and `queuedRecovery` return the entry and its `state`: `None` (0), `Waiting` (1), `Ready` (2) or `Expired` (3). Only `Ready` entries can execute (limit increases also need the vault unpaused).
+Every signer-set change (executed rotation or recovery) removes the queued limit increases, rotation, resume and recovery proposal, because they were approved or proposed under the previous set. A queued guardian change survives a rotation (it is removed by a recovery), and a queued rotation survives a guardian change: executing one never removes the other, and the separation rules are checked again when each executes. While `recoveryProtected()` is true (the guardian holds the pause and a recovery proposal is pending, or a veto happened less than `recoveryDelay + limitIncreaseDelay` ago), rotations and guardian changes cannot execute (`RecoveryInProgress`). The views `queuedReleaseLimits`, `queuedDepositLimits`, `queuedGuardianChange`, `queuedSignerRotation`, `queuedResume` and `queuedRecovery` return the entry and its `state`: `None` (0), `Waiting` (1), `Ready` (2) or `Expired` (3). Only `Ready` entries can execute (limit increases also need the vault unpaused, a resume needs it paused).
 
 ### Limit increases
 
@@ -143,22 +145,33 @@ Every signer-set change (executed rotation or recovery) removes all queued entri
 
 ### Guardian changes
 
-`changeGuardian` queues the new guardian (`GuardianChangeQueued`); `executeGuardianChange(nonce)` applies it, also while paused (`GuardianChangeExecuted`), drops queued increases and rotations, and resets the guardian's recovery-cancel allowance. The recovery admin can cancel a queued change with `cancelGuardianChange`. Approving the current guardian withdraws a queued change (`GuardianChangeWithdrawn`). The guardian cannot cancel its own replacement: otherwise a lost or hostile guardian could never be replaced. Because a new guardian, a limit increase and a rotation all wait the same delay, a quorum that queues them together still leaves the current guardian the whole delay to cancel the increase and the rotation and pause.
+`changeGuardian` queues the new guardian (`GuardianChangeQueued`); `executeGuardianChange(nonce)` applies it, also while paused (`GuardianChangeExecuted`), drops queued increases and resumes, keeps a queued rotation, and resets the guardian's recovery-cancel allowance. The recovery admin can cancel a queued change with `cancelGuardianChange`. Approving the current guardian withdraws a queued change (`GuardianChangeWithdrawn`). The guardian cannot cancel its own replacement: otherwise a lost or hostile guardian could never be replaced. Because a new guardian, a limit increase and a rotation all wait the same delay, a quorum that queues them together still leaves the current guardian the whole delay to cancel the increase and the rotation and pause.
+
+### Resume
+
+`resume` queues a quorum resume (`ResumeQueued`); `executeResume(nonce)` lifts the pause after `limitIncreaseDelay` (`VaultResumed`). The guardian or the recovery admin can cancel it with `cancelResume`. When the guardian lifts the pause itself (`unpause`, `VaultUnpaused`) a queued resume is removed, so an old approval cannot lift a later pause. Stolen keys can therefore no longer resume and release in the same transaction.
 
 ### Signer rotations
 
-`rotateSigners` queues the new set (`SignerRotationQueued`); `executeSignerRotation(nonce)` installs it, also while paused, increments `signerSetVersion` and emits `SignerRotationExecuted`. The guardian or the recovery admin can cancel with `cancelSignerRotation`. The separation rules are checked again at execution, since the guardian may have changed meanwhile. Honest signers that want to retire a compromised key therefore wait the delay too; meanwhile the guardian can pause.
+`rotateSigners` queues the new set (`SignerRotationQueued`); `executeSignerRotation(nonce)` installs it, also while paused, increments `signerSetVersion` and emits `SignerRotationExecuted`. The guardian or the recovery admin can cancel with `cancelSignerRotation`. The separation rules are checked again at execution, since the guardian may have changed meanwhile; a queued guardian change is kept. Honest signers that want to retire a compromised key therefore wait the delay too; meanwhile the guardian can pause.
 
 ### Containing two stolen keys
 
-The guardian alone cannot stop a stolen quorum: it cannot cancel its own replacement, and once an attacker-chosen guardian takes office nobody would cancel the next increase. Two rules close this:
+The guardian alone cannot stop a stolen quorum: it cannot cancel its own replacement, and once an attacker-chosen guardian takes office nobody would cancel the next increase. The rules:
 
-- the recovery admin (the Safe through the XTC timelock) can cancel a queued guardian change, signer rotation or limit increase. It cannot queue, approve or execute anything with this power;
-- when a guardian change executes, every queued limit increase and signer rotation is dropped (`CancelReason.GuardianChanged`), so anything the quorum wants to raise under a new guardian waits a full delay that starts after the change, during which the recovery admin can still cancel.
+- the guardian pauses; only the guardian or a queued quorum resume lifts the pause, and the guardian cancels every queued resume, increase and rotation;
+- while the guardian holds the pause, the quorum cannot veto a recovery proposal, so the recovery admin proposes new signers and a new guardian, and the proposal executes after `recoveryDelay`;
+- while that recovery is under way (`recoveryProtected`), a rotation or a guardian change cannot execute, so the stolen quorum cannot replace the guardian or void the recovery;
+- the recovery admin (the Safe through the XTC timelock) can cancel a queued guardian change, signer rotation, resume or limit increase, at most once per kind every `2 * limitIncreaseDelay` (`recoveryAdminCancelAvailableAt(action)`). It cannot queue, approve or execute anything with this power;
+- when a guardian change executes, every queued limit increase and resume is dropped (`CancelReason.GuardianChanged`), so anything the quorum wants to raise under a new guardian waits a full delay that starts after the change.
 
-The sequence "queue a new guardian and an increase, let the honest guardian cancel the increase and pause, execute the guardian change, resume, re-queue the increase" therefore fails twice: the recovery admin cancels the guardian change, and if it does not, it cancels the re-queued increase.
+Against a compromised recovery admin, the cancel limit means it can delay each kind of action by at most one delay per `2 * limitIncreaseDelay`, never block it; and a quorum veto cancels the vetoed proposal or any later one (a new proposal cannot dodge an approved veto) and bars new proposals for `recoveryDelay`.
 
-This works only if the recovery admin can act within the vault's delays. Its own execution delay `T` (48 hours for the XTC `TimelockController`) must be shorter than `limitIncreaseDelay` (`L`), and therefore than `recoveryDelay` (`D`): `T < L <= D`. On Cronos mainnet (chain ID 25) the constructor enforces `L >= 3 days` (`MIN_MAINNET_LIMIT_INCREASE_DELAY`) and `D >= 7 days` (`MIN_MAINNET_RECOVERY_DELAY`); other chains accept any non-zero values so tests stay short. Operationally, the Safe owners schedule the timelock cancel call as soon as an unexpected `GuardianChangeQueued`, `SignerRotationQueued` or `*IncreaseQueued` event appears; the cancel functions take no id and cancel whatever is queued when they execute.
+Order of operations for the honest side when two keys are stolen: the guardian pauses first, then the recovery admin proposes. A veto obtained before the pause still bars proposals for `recoveryDelay`, but `recoveryProtected` also covers that window plus `limitIncreaseDelay`, so the stolen quorum cannot replace the guardian before the recovery admin can propose again.
+
+The guardian and the recovery admin together can replace the signers (pause, then an unvetoable recovery): they are two separate parties and must stay so.
+
+This works only if the recovery admin can act within the vault's delays. Its own execution delay `T` (48 hours for the XTC `TimelockController`) must be shorter than `limitIncreaseDelay` (`L`), and therefore than `recoveryDelay` (`D`): `T < L <= D`. On Cronos mainnet (chain ID 25) the constructor enforces `L >= 3 days` (`MIN_MAINNET_LIMIT_INCREASE_DELAY`) and `D >= 7 days` (`MIN_MAINNET_RECOVERY_DELAY`); other chains accept any non-zero values so tests stay short. `T < L` is not checked on chain (the vault cannot read the timelock's delay): the testnet deployment plan enforces it (`BRIDGE_TESTNET_RECOVERY_ADMIN_DELAY`), and there is no mainnet deployment script in this repository, so it is a manual check of the mainnet deployment (see [Deployment controls](#deployment-controls)). The recovery admin's Safe owners must not be bridge signer keys (or the guardian key): the vault checks that the recovery admin address is not a signer, but it cannot see the owners behind a timelock and a Safe. Operationally, the Safe owners schedule the timelock cancel call as soon as an unexpected `GuardianChangeQueued`, `SignerRotationQueued` or `*IncreaseQueued` event appears; the cancel functions take no id and cancel whatever is queued when they execute.
 
 ### Events
 
@@ -166,14 +179,15 @@ Each step has its own event so that an off-chain relayer never sees the same eve
 
 | Step | Event | Nonce field |
 |---|---|---|
-| Applied by the approval | `LimitsUpdated`, `DepositLimitsUpdated`, `GuardianChangeWithdrawn`, `VaultResumed`, `ForeignTokenRescued` | nonce consumed by this approval |
-| Queued by the approval | `LimitIncreaseQueued`, `DepositLimitIncreaseQueued`, `GuardianChangeQueued`, `SignerRotationQueued` | nonce consumed by this approval |
-| Executed from the queue | `LimitIncreaseExecuted`, `DepositLimitIncreaseExecuted`, `GuardianChangeExecuted`, `SignerRotationExecuted` | `queuedNonce`, consumed earlier by the queuing approval |
+| Applied by the approval | `LimitsUpdated`, `DepositLimitsUpdated`, `GuardianChangeWithdrawn`, `ForeignTokenRescued` | nonce consumed by this approval |
+| Queued by the approval | `LimitIncreaseQueued`, `DepositLimitIncreaseQueued`, `GuardianChangeQueued`, `SignerRotationQueued`, `ResumeQueued` | nonce consumed by this approval |
+| Executed from the queue | `LimitIncreaseExecuted`, `DepositLimitIncreaseExecuted`, `GuardianChangeExecuted`, `SignerRotationExecuted`, `VaultResumed` | `queuedNonce`, consumed earlier by the queuing approval |
 | Recovery | `RecoveryRotationProposed`, `RecoveryRotationExecuted` | proposal id, no governance nonce |
-| Recovery veto | `RecoveryRotationVetoed` | proposal id and nonce consumed by the veto |
+| Recovery veto | `RecoveryRotationVetoed` | id of the proposal removed (the vetoed one or a later one) and nonce consumed by the veto |
+| Guardian | `VaultPaused`, `VaultUnpaused` | none |
 | Removed without execution | `QueuedActionCancelled(action, queuedId, reason, cancelledBy)` | `queuedId` of the removed entry |
 
-`QueuedActionCancelled.reason` is `Guardian` (0, `cancelledBy` is the guardian), `Superseded` (1, replaced by a later approval or proposal of the same kind), `SignerSetChanged` (2, removed by a rotation or recovery), `RecoveryAdmin` (3, `cancelledBy` is the recovery admin) or `GuardianChanged` (4, removed because a new guardian took office). `cancelledBy` is zero for the automatic reasons 1, 2 and 4. `action` is the control action that queued the entry, or `RECOVERY_ROTATION` for recovery proposals. A mixed limit change emits `LimitsUpdated` (the part applied now) and `LimitIncreaseQueued` with the same nonce: two different events for the two parts of one approval. Watchers should alert on every `*Queued` and `RecoveryRotationProposed` event.
+`QueuedActionCancelled.reason` is `Guardian` (0, `cancelledBy` is the guardian), `Superseded` (1, replaced by a later approval or proposal of the same kind), `SignerSetChanged` (2, removed by a rotation or recovery), `RecoveryAdmin` (3, `cancelledBy` is the recovery admin) or `GuardianChanged` (4, removed because a new guardian took office). `cancelledBy` is zero for the automatic reasons 1, 2 and 4. `action` is the control action that queued the entry, or `RECOVERY_ROTATION` for recovery proposals. A mixed limit change emits `LimitsUpdated` (the part applied now) and `LimitIncreaseQueued` with the same nonce: two different events for the two parts of one approval. Watchers should alert on every `*Queued` and `RecoveryRotationProposed` event. Note for the relayer: `resume` now emits `ResumeQueued`, and `VaultResumed` carries the queuing nonce when `executeResume` runs.
 
 ## Recovery of lost signer keys
 
@@ -181,11 +195,11 @@ If two of the three signer keys are lost, no quorum can rotate the signers and t
 
 - the new set follows the usual signer rules; the new guardian must not be one of them, and neither may be the recovery admin;
 - the proposal gets an id (`recoveryProposalCount`) and becomes executable by anyone with `executeRecoveryRotation(proposalId)` after `recoveryDelay`, within `QUEUE_GRACE_PERIOD`; a new proposal replaces the previous one and restarts the delay;
-- the current quorum can veto it with `vetoRecoveryRotation(proposalId, …)` (action `CANCEL_RECOVERY`, payload bound to the id); an executed signer rotation removes it;
+- the current quorum can veto it with `vetoRecoveryRotation(proposalId, …)` (action `CANCEL_RECOVERY`, payload bound to the id; it removes the pending proposal if its id is `proposalId` or later), except while the guardian holds the pause (`VetoDisabledWhilePaused`); after a veto the recovery admin cannot propose before `recoveryProposalBlockedUntil` (`recoveryDelay` later); an executed signer rotation removes it, but cannot execute while `recoveryProtected()`;
 - the guardian can cancel with `cancelRecoveryRotation`, but at most once per `2 * recoveryDelay` (`guardianRecoveryCancelAvailableAt`); the allowance is reset when a new guardian takes office. A hostile guardian can therefore delay a recovery by one proposal, never block it: the admin proposes again at once, and that proposal executes before the guardian may cancel again. This requires the admin's own delay `T` to be shorter than `recoveryDelay`;
-- execution installs the new signers and the new guardian, increments `signerSetVersion`, removes every queued entry, emits `RecoveryRotationExecuted` (no governance nonce is consumed) and works while paused, so the new quorum can then resume.
+- execution installs the new signers and the new guardian, increments `signerSetVersion`, removes every queued entry, emits `RecoveryRotationExecuted` (no governance nonce is consumed) and works while paused, so the new guardian can then unpause.
 
-The recovery admin cannot release, pause, resume, change limits, rescue tokens or become a signer or the guardian. The path covers lost keys, not stolen ones: a quorum controlled by an attacker can veto every proposal. Against a compromised recovery admin the defence is the quorum veto: a decoy proposal can use up the guardian's single cancel, but the honest quorum vetoes the next one. A stolen quorum can no longer void a proposal instantly by rotating, because its rotation waits `limitIncreaseDelay` and the guardian can cancel it.
+The recovery admin cannot release, pause, resume, change limits, rescue tokens or become a signer or the guardian. The path also covers stolen keys once the guardian holds the pause, since the veto is then disabled. Against a compromised recovery admin the defence is the quorum veto (outside a guardian pause): a decoy proposal can use up the guardian's single cancel, but the honest quorum vetoes the next one. A stolen quorum can no longer void a proposal instantly by rotating, because its rotation waits `limitIncreaseDelay` and the guardian can cancel it.
 
 ## Refund of an unsettled deposit
 
@@ -225,7 +239,7 @@ Deployment is a separate reviewed operation. Before any Cronos transaction:
 1. confirm the canonical XTC proxy from `deployments/cronos.json` and the Cronos Explorer;
 2. define three distinct bridge signer addresses and a separate guardian;
 3. define conservative initial release limits and deposit limits consistent with the Xitcoin route (see [Limits](#limits));
-4. set `GovernanceConfig`: `recoveryAdmin` = the XTC timelock (distinct from the guardian and the signers), `limitIncreaseDelay` longer than the timelock's 48 hours (at least 3 days, enforced on mainnet), `recoveryDelay` = 30 days (at least 7 days, enforced on mainnet); see [Containing two stolen keys](#containing-two-stolen-keys);
+4. set `GovernanceConfig`: `recoveryAdmin` = the XTC timelock (distinct from the guardian and the signers), `limitIncreaseDelay` longer than the timelock's 48 hours (at least 3 days, enforced on mainnet), `recoveryDelay` = 30 days (at least 7 days, enforced on mainnet); check by hand that the timelock delay `T` is shorter than `limitIncreaseDelay` (there is no mainnet deployment script to enforce it) and that no Safe owner behind the timelock is a bridge signer key or the guardian key; see [Containing two stolen keys](#containing-two-stolen-keys);
 5. derive and record the route identifier;
 6. reproduce the build from `package-lock.json`;
 7. test construction on Cronos testnet;
@@ -240,8 +254,9 @@ The repository provides a fail-closed testnet deployment command. It accepts
 only Cronos EVM Testnet chain ID `338`, deploys the fixed-supply `tXTC` test
 asset and the vault for route
 `XTC:CRONOS-TESTNET:338:XITCOIN-TESTNET-V2-1`, and writes a new local deployment
-record with mode `0600`. The vault starts paused and requires a later 2-of-3
-signer approval to resume. It refuses Cronos mainnet chain ID `25`, duplicate
+record with mode `0600`. The vault starts paused; the guardian lifts the pause,
+or a 2-of-3 signer approval queues a resume executable after the limit
+increase delay. It refuses Cronos mainnet chain ID `25`, duplicate
 signers, a signer used as guardian or recovery admin, a guardian used as
 recovery admin, unsafe release or deposit limits (including a maximum deposit
 above the maximum release) or delays, an unfunded tCRO deployer and overwriting an earlier record.

@@ -15,22 +15,26 @@ also approves every control action (resume, signer rotation, release limits,
 deposit limits, guardian change and foreign-token rescue). Since the audit
 fixes:
 
-- limit increases, guardian changes and signer rotations are queued for
-  `limitIncreaseDelay` (constructor value, at least 24 hours in production)
-  and executed by anyone afterwards; decreases, `resume` and rescue stay
-  immediate; the guardian can cancel a queued limit increase or rotation but
-  not its own replacement; the recovery admin can cancel all three kinds,
-  including a guardian change (cancel-only); a new guardian starts with no
-  pending increase or rotation;
+- limit increases, guardian changes, signer rotations and quorum resumes are
+  queued for `limitIncreaseDelay` (constructor value, at least 3 days on
+  mainnet) and executed by anyone afterwards; decreases and rescue stay
+  immediate; the guardian can lift its own pause at once (`unpause`) and
+  cancel a queued limit increase, rotation or resume, but not its own
+  replacement; the recovery admin can cancel every kind, including a
+  guardian change (cancel-only), at most once per kind every
+  `2 * limitIncreaseDelay`; a new guardian starts with no pending increase
+  or resume; a queued rotation and a queued guardian change are independent;
 - on Cronos mainnet the constructor enforces `limitIncreaseDelay >= 3 days`
   and `recoveryDelay >= 7 days`, so that the recovery admin's own 48-hour
   timelock delay is shorter than both;
 - the immutable `recoveryAdmin` (the XTC timelock) can propose a new signer
   set and guardian that become executable after `recoveryDelay` (30 days in
-  production); the current quorum can veto it, the guardian can cancel at
-  most one proposal per `2 * recoveryDelay` (reset when the guardian
-  changes), and the recovery admin has no other power beyond cancelling
-  queued actions;
+  production); the current quorum can veto it except while the guardian holds
+  the pause, a veto bars new proposals for `recoveryDelay`, the guardian can
+  cancel at most one proposal per `2 * recoveryDelay` (reset when the
+  guardian changes), rotations and guardian changes cannot execute while a
+  recovery is under way during a guardian pause, and the recovery admin has
+  no other power beyond rate-limited cancels;
 - the guardian, the signers and the recovery admin are always distinct;
 - `maxDepositAmount <= maxReleaseAmount`, and an unsettled deposit is
   refunded with an ordinary release under `refundBurnId(depositId)`;
@@ -42,9 +46,12 @@ raise limits, replace the guardian or rotate the signers in the same block as
 a release: the guardian and the recovery admin have the whole delay to
 cancel, and the guardian can pause. Replacing the guardian first does not
 help: the recovery admin can cancel the change, and any increase restarts a
-full delay under the new guardian. It can still
-resume after a pause (not delayed, for availability), veto a recovery and
-release up to the limits in force each day. Recovery covers lost keys. The
+full delay under the new guardian. Once the guardian pauses, the stolen
+quorum can neither lift the pause (its resume waits and is cancelled) nor
+veto the recovery that replaces it. Before the pause it can release up to the
+limits in force. The guardian and the recovery admin together could replace
+the signers, so they must stay separate parties, and no Safe owner behind the
+recovery admin may be a bridge signer key. The
 pause deliberately stops deposits and releases together (see
 `BRIDGE_VAULT.md`, Pause scope).
 
@@ -115,12 +122,10 @@ rotated at all.
 
 ### 4. Resume after pause
 
-Today `resume` needs the same quorum and is immediate.
+Implemented: a quorum `resume` is queued for `limitIncreaseDelay` and can be
+cancelled by the guardian and the recovery admin; the guardian lifts its own
+pause at once, so a false alarm costs no delay. Remaining options:
 
-- Delay `resume` (for example 24 to 48 hours): a compromised quorum cannot
-  unpause and release at once after the guardian has paused; the guardian
-  could also be allowed to cancel a pending resume.
-- Against: lengthens every legitimate outage, including false alarms.
 - Require an independent role to co-approve `resume`: stronger, with the same
   availability cost as option 2.
 - Keep releases paused but allow deposits (or the reverse) after a partial
@@ -129,6 +134,6 @@ Today `resume` needs the same quorum and is immediate.
 ## Decision needed
 
 For the mainnet vault the owner should confirm the delay values and the
-recovery admin, and decide whether options 2 and 4 should also be included,
+recovery admin, and decide whether option 2 should also be included,
 and which existing key set (if any) holds a separate role. Each choice needs its own design review, tests and relayer
 changes before implementation.

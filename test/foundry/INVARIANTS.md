@@ -26,7 +26,7 @@ on the same chain receives cross-vault replays. After every call:
 | A call is accepted exactly when the specification allows it (queued actions only after their delay, inside the grace period, with the queuing nonce and signer set); a rejected call changes no state; a quorum approval never raises a limit, replaces the guardian or rotates the signers in the same call | `_acceptanceMatchesSpecification`, `_releaseLimits` |
 | Releases and control actions need 2 of the current 3 signers, the current nonce and the current signer-set version; rotated-out, outsider, duplicate, high-s, compact, malformed and expired signatures never count | `_onlyCurrentQuorumAuthorizes` |
 | Signatures for another chain ID, another vault or another EIP-712 domain never count | `_noCrossDomainReplay` |
-| While paused, no deposit or release moves XTC; only the guardian pauses; only a quorum resumes | `_pausedMeansNoMovement` |
+| While paused, no deposit or release moves XTC; only the guardian pauses; only the guardian or a delayed quorum resume lifts the pause | `_pausedMeansNoMovement` |
 | Rescue never moves XTC, even with a valid quorum | `_rescueNeverMovesXtc` |
 | XTC leaves only to the approved recipient, in the approved amount; a front-runner submitting copied calldata pays the approved recipient once and receives nothing | `_onlyApprovedRecipientsPaid` |
 
@@ -66,8 +66,9 @@ has no other power.
 
 - Whether the signer service only signs real, final Xitcoin burns, and the
   security of the signer keys. A compromised 2-of-3 quorum can release up to
-  the limits in force, resume and veto a recovery; raising limits, replacing
-  the guardian or rotating the signers waits for the delay. The tests treat the quorum as
+  the limits in force until the guardian pauses; resuming, raising limits,
+  replacing the guardian or rotating the signers waits for the delay, and the
+  veto is disabled while the guardian holds the pause. The tests treat the quorum as
   the authority it is.
 - The XTC token itself. The adversarial token models show what the vault and
   escrow do if the token misbehaves; the escrow does not check how much a
