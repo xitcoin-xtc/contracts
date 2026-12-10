@@ -53,6 +53,13 @@ describe('Cronos testnet deployment controls', function () {
     expect(() => validateCronosTestnetPlan(input({
       recoveryAdmin: '0x4444444444444444444444444444444444444444'
     }))).to.throw('recovery admin must be separate from the guardian');
+    expect(validateCronosTestnetPlan(input()).recoveryAdminDelay).to.equal(0n);
+    expect(() => validateCronosTestnetPlan(input({ recoveryAdminDelay: '3600' })))
+      .to.throw('recovery admin delay must be shorter than the limit increase delay');
+    expect(() => validateCronosTestnetPlan(input({ recoveryAdminDelay: '-1' })))
+      .to.throw('whole number of seconds');
+    expect(validateCronosTestnetPlan(input({ recoveryAdminDelay: '3599' })).recoveryAdminDelay)
+      .to.equal(3599n);
     expect(() => validateCronosTestnetPlan(input({ recoveryDelay: '3599' })))
       .to.throw('must not be shorter');
   });

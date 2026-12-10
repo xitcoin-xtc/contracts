@@ -94,6 +94,17 @@ export function validateCronosTestnetPlan(input) {
   if (recoveryDelay < limitIncreaseDelay) {
     throw new Error('recovery delay must not be shorter than the limit increase delay');
   }
+  // Execution delay of the recovery admin itself (0 for a plain account, the
+  // minimum delay of a timelock). Its cancellations and proposals only work
+  // if it can act within the vault's delays.
+  const adminDelayText = String(input.recoveryAdminDelay ?? '0').trim();
+  if (!/^(?:0|[1-9][0-9]*)$/.test(adminDelayText)) {
+    throw new Error('recovery admin delay must be a whole number of seconds');
+  }
+  const recoveryAdminDelay = BigInt(adminDelayText);
+  if (recoveryAdminDelay >= limitIncreaseDelay) {
+    throw new Error('recovery admin delay must be shorter than the limit increase delay');
+  }
   return Object.freeze({
     chainId,
     routeLabel: TESTNET_ROUTE_LABEL,
@@ -109,6 +120,7 @@ export function validateCronosTestnetPlan(input) {
     maxLockedAmount,
     limitIncreaseDelay,
     recoveryAdmin,
-    recoveryDelay
+    recoveryDelay,
+    recoveryAdminDelay
   });
 }
