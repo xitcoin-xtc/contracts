@@ -29,9 +29,11 @@ The implementation address may change through the independently governed UUPS up
 - per-release and daily release limits cap release exposure;
 - per-deposit, daily deposit and total locked limits cap what can be locked;
 - releases cannot exceed the vault's actual XTC balance;
-- deposits and releases reject the zero and conventional dead addresses;
-- the emergency guardian can pause immediately but cannot resume the vault;
+- deposits and releases reject the zero and conventional dead addresses, the vault itself and the canonical asset contract, the same rule the Xitcoin side applies;
+- the emergency guardian can pause immediately but cannot resume the vault; the guardian is never one of the signers;
 - resumption, signer rotation, release and deposit limit changes, guardian changes and foreign-token rescue require signer quorum and a monotonic governance nonce;
+- a limit increase or a guardian change approved by the quorum waits `limitIncreaseDelay` before it can be executed, and the guardian can cancel a queued limit increase; decreases apply at once;
+- if two signer keys are lost, the immutable `recoveryAdmin` can propose a new signer set that becomes executable after `recoveryDelay`; the guardian or the current quorum can cancel it, and the recovery admin has no other power;
 - no owner or administrative withdrawal of canonical XTC exists;
 - a quorum-controlled rescue is restricted to unrelated ERC-20 assets; it reverts if the vault's XTC balance changes, so a token address that shares XTC's balance ledger cannot be used to move XTC.
 
@@ -42,10 +44,16 @@ The signer service must approve a release only after independently confirming fi
 | Actor | Can | Cannot |
 |---|---|---|
 | Anyone | `deposit` while not paused and within the deposit limits; submit a `release` or control action that carries valid quorum signatures (the submitter is not part of what is signed) | Move canonical XTC out of the vault without a valid release approval |
-| Guardian | `pause` (stops `deposit` and `release` immediately) | Resume, change limits, rotate signers, replace itself, rescue tokens or move funds |
-| 2 of the 3 current signers | Approve `release`, `resume`, `rotateSigners`, `updateLimits` (release limits), `updateDepositLimits`, `changeGuardian`, `rescueForeignToken` | Rescue canonical XTC; reuse an approval after its nonce, signer-set version or deadline has passed |
+| Anyone | `executeLimitIncrease`, `executeDepositLimitIncrease`, `executeGuardianChange`, `executeRecoveryRotation` once the delay has passed | Execute anything that was not queued by the quorum or proposed by the recovery admin, or before its delay |
+| Guardian | `pause` (stops `deposit` and `release` immediately); `cancelLimitIncrease`, `cancelDepositLimitIncrease`, `cancelRecoveryRotation` | Resume, change limits, rotate signers, replace itself, cancel its own replacement, rescue tokens or move funds |
+| 2 of the 3 current signers | Approve `release`, `resume`, `rotateSigners`, `updateLimits` (release limits), `updateDepositLimits`, `changeGuardian`, `rescueForeignToken`, `vetoRecoveryRotation` | Rescue canonical XTC; raise a limit or replace the guardian before the delay; reuse an approval after its nonce, signer-set version or deadline has passed |
+| Recovery admin | `proposeRecoveryRotation` | Release, pause, resume, change limits or the guardian, rescue tokens, execute its proposal early |
 
-Control actions other than `resume` are accepted whether or not the vault is paused; `resume` requires the paused state. All of them take effect in the transaction that executes them; there is no delay. The guardian therefore cannot veto a compromised quorum: the same quorum can replace the guardian, raise limits and resume. Options for changing this are described, but not implemented, in [`GOVERNANCE_PROPOSAL.md`](GOVERNANCE_PROPOSAL.md).
+Control actions other than `resume` are accepted whether or not the vault is paused; `resume` requires the paused state. Resumption, signer rotation, decreases and foreign-token rescue take effect in the transaction that executes them. Limit increases and guardian changes are queued (see [Delays](#delays)). A compromised quorum can still resume after a pause, rotate the signers to its own keys and release within the limits in force; it can no longer raise those limits or replace the guardian without leaving the guardian `limitIncreaseDelay` to cancel the increase and pause. The remaining options are described in [`GOVERNANCE_PROPOSAL.md`](GOVERNANCE_PROPOSAL.md).
+
+### Pause scope
+
+`pause` stops `deposit` and `release` together, and so do the paused-state checks on `executeLimitIncrease` and `executeDepositLimitIncrease`. This is deliberate: the guardian pauses when it suspects that the signers, the relayer or the Xitcoin side are wrong, and in each of those cases neither direction can be trusted. Releases could pay out on false burn records, and deposits could lock XTC that the chain would never mint or that a later incident response would have to refund. A single switch is also easier to reason about and to monitor. Signer rotation, recovery, guardian changes and limit decreases still work while paused, so the vault can be repaired before the quorum resumes it.
 
 ### What each signature binds
 
@@ -62,8 +70,11 @@ All signatures use the EIP-712 domain `name = "Xitcoin Cronos Bridge Vault"`, `v
 | `UPDATE_DEPOSIT_LIMITS` | `updateDepositLimits` | `keccak256(abi.encode(maxDepositAmount, dailyDepositLimit, maxLockedAmount))` |
 | `CHANGE_GUARDIAN` | `changeGuardian` | `keccak256(abi.encode(newGuardian))` |
 | `RESCUE_FOREIGN_TOKEN` | `rescueForeignToken` | `keccak256(abi.encode(token, recipient, amount))` |
+| `CANCEL_RECOVERY` | `vetoRecoveryRotation` | `keccak256(abi.encode(address[3] proposedSigners))` |
 
 Because all control actions share one nonce, approvals are strictly ordered: two approvals signed for the same nonce can never both execute, and an approval left unused is invalidated by any other control action.
+
+The signed messages are unchanged by the delays: a limit increase or guardian change is approved with the same `Control` message as before, and the approval queues the change instead of applying it.
 
 Deposits are not signed. Each `Deposited` event carries `depositId = keccak256(abi.encode(block.chainid, vault, routeId, depositor, recipient, amount, depositNonce))`.
 
@@ -83,9 +94,49 @@ All amounts are in the canonical token's base units (18 decimals). Day buckets a
 - `dailyDepositLimit`: `depositedToday` resets when the UTC day changes (`depositDay` holds the day index); a deposit that would take it above the limit reverts with `DailyDepositLimitExceeded`;
 - `maxLockedAmount`: a deposit reverts with `LockedAmountCapExceeded` if `asset.balanceOf(vault) + amount` would exceed it. The check uses the vault's real token balance, so direct transfers to the vault (donations) and the bootstrap reserve moved in by `CronosBootstrapEscrow` count toward the cap, although neither goes through `deposit` and neither is limited by it.
 
-All three are set in the constructor and can be changed only by a quorum `updateDepositLimits` action. The constructor and the action require every value to be non-zero, `maxDepositAmount <= dailyDepositLimit` and `maxDepositAmount <= maxLockedAmount`; otherwise they revert with `InvalidDepositLimits`. A change applies immediately and does not reset the current day's total. Lowering `dailyDepositLimit` below the day's total blocks deposits until the next UTC day; lowering `maxLockedAmount` below the current balance blocks deposits until releases bring the balance back under it. Deposit limits never affect releases.
+All three are set in the constructor and can be changed only by a quorum `updateDepositLimits` action. The constructor and the action require every value to be non-zero, `maxDepositAmount <= dailyDepositLimit` and `maxDepositAmount <= maxLockedAmount`; otherwise they revert with `InvalidDepositLimits`. A change that raises none of the three values applies immediately; one that raises any of them is queued (see [Delays](#delays)). Neither resets the current day's total. Lowering `dailyDepositLimit` below the day's total blocks deposits until the next UTC day; lowering `maxLockedAmount` below the current balance blocks deposits until releases bring the balance back under it. Deposit limits never affect releases.
 
-Anyone can fill the locked cap with a direct transfer and so block deposits. Such a transfer cannot be withdrawn by its sender, so it is costly; the quorum can respond by raising the cap within the Xitcoin route limit, and the guardian can pause.
+Anyone can fill the locked cap with a direct transfer and so block deposits. Such a transfer cannot be withdrawn by its sender, so it is costly; the quorum can respond by raising the cap within the Xitcoin route limit (after the delay), and the guardian can pause.
+
+## Delays
+
+`limitIncreaseDelay` and `recoveryDelay` are immutable and set in the constructor through `GovernanceConfig`. `limitIncreaseDelay` must be non-zero, `recoveryDelay` at least as long, and both at most `MAX_DELAY` (365 days). Production values: `limitIncreaseDelay` of at least 24 hours (48 hours matches the XTC timelock) and `recoveryDelay` of 30 days. Tests use shorter values.
+
+### Limit increases
+
+`updateLimits` and `updateDepositLimits` compare each requested value with the one in force:
+
+- if no value rises, the change applies at once and emits `LimitsUpdated` or `DepositLimitsUpdated`;
+- if any value rises, the lower of the current and requested value applies at once to each limit (so the decreasing part never waits), and the full requested set is queued in `queuedReleaseLimits` or `queuedDepositLimits` with `executableAt = block.timestamp + limitIncreaseDelay`. The call emits `LimitIncreaseQueued` or `DepositLimitIncreaseQueued` with the governance nonce it consumed.
+
+Anyone can then call `executeLimitIncrease(nonce)` or `executeDepositLimitIncrease(nonce)` with that nonce. Execution reverts unless something is queued (`NothingQueued`), the nonce matches (`QueuedNonceMismatch`), the signer set that approved it is still the current one (`QueuedActionStale`), the delay has passed (`QueueDelayNotElapsed`), the `QUEUE_GRACE_PERIOD` of 14 days after `executableAt` has not (`QueuedActionExpired`), and the vault is not paused. Execution does not consume a governance nonce.
+
+There is one queue slot for release limits and one for deposit limits. Any later `updateLimits` or `updateDepositLimits` replaces the queued entry (emitting `LimitIncreaseCancelled` or `DepositLimitIncreaseCancelled`), so the quorum withdraws an increase by approving the current values. The guardian cancels with `cancelLimitIncrease` or `cancelDepositLimitIncrease`. Watchers should alert on every `*Queued` event.
+
+### Guardian changes
+
+`changeGuardian` queues the new guardian in `queuedGuardianChange` with the same delay and rules; `executeGuardianChange(nonce)` applies it, also while paused, and emits `GuardianChanged`. Approving the current guardian withdraws a queued change. The guardian cannot cancel its own replacement: otherwise a lost or hostile guardian could never be replaced. Because both changes wait the same delay, a quorum that queues a new guardian and a limit increase together still leaves the current guardian the whole delay to cancel the increase and pause.
+
+## Recovery of lost signer keys
+
+If two of the three signer keys are lost, no quorum can rotate the signers and the vault would stay frozen. The immutable `recoveryAdmin` (intended: the XTC `TimelockController` owned by the 2-of-3 Safe, see `deployments/cronos.json`) can call `proposeRecoveryRotation(newSigners)`:
+
+- the new set follows the usual signer rules and must not contain the guardian;
+- it becomes executable by anyone with `executeRecoveryRotation` after `recoveryDelay`, within `QUEUE_GRACE_PERIOD`, and only if the signer set has not changed since the proposal;
+- the guardian (`cancelRecoveryRotation`) or the current quorum (`vetoRecoveryRotation`, action `CANCEL_RECOVERY`) can cancel it; a quorum rotation in between also voids it;
+- execution rotates the signers like `rotateSigners`, increments `signerSetVersion`, emits `SignersRotated` (with the current, unconsumed `governanceNonce`) and `RecoveryRotationExecuted`, and works while paused so the new quorum can then resume.
+
+The recovery admin cannot release, pause, resume, change limits or the guardian, or rescue tokens. The path does not help against stolen keys: a quorum controlled by an attacker can veto it, and a hostile guardian can cancel it. A rotation also voids every queued limit increase and guardian change, because they were approved by the previous set.
+
+## Refund of an unsettled deposit
+
+A deposit that Xitcoin cannot settle (for example because the chain refuses the recipient) is refunded with an ordinary `release`, without new contract code:
+
+- `sourceBurnId = refundBurnId(depositId) = keccak256(abi.encode("XITCOIN_BRIDGE_REFUND_V1", depositId))`;
+- `recipient` is the depositor from the `Deposited` event and `amount` the deposited amount;
+- the quorum signs the usual `Release` message.
+
+`processedBurns` makes the refund payable once. The tag keeps refund identifiers apart from native burn identifiers, which are hashes of different data. A refund counts toward the release limits like any other release. The signers must sign a refund only after Xitcoin has recorded the deposit as refunded and can never mint it; the vault cannot check this.
 
 ### Xitcoin route limits
 
@@ -133,11 +184,12 @@ Deployment is a separate reviewed operation. Before any Cronos transaction:
 1. confirm the canonical XTC proxy from `deployments/cronos.json` and the Cronos Explorer;
 2. define three distinct bridge signer addresses and a separate guardian;
 3. define conservative initial release limits and deposit limits consistent with the Xitcoin route (see [Limits](#limits));
-4. derive and record the route identifier;
-5. reproduce the build from `package-lock.json`;
-6. test construction on Cronos testnet;
-7. verify the exact source and constructor arguments in Cronos Explorer;
-8. perform deposits and releases with low-value test assets before considering a production route.
+4. set `GovernanceConfig`: `limitIncreaseDelay` of at least 24 hours, `recoveryAdmin` = the XTC timelock, `recoveryDelay` = 30 days (see [Delays](#delays));
+5. derive and record the route identifier;
+6. reproduce the build from `package-lock.json`;
+7. test construction on Cronos testnet;
+8. verify the exact source and constructor arguments in Cronos Explorer;
+9. perform deposits and releases with low-value test assets before considering a production route.
 
 No private key, mnemonic, API key or RPC credential belongs in this repository.
 
@@ -149,15 +201,20 @@ asset and the vault for route
 `XTC:CRONOS-TESTNET:338:XITCOIN-TESTNET-V2-1`, and writes a new local deployment
 record with mode `0600`. The vault starts paused and requires a later 2-of-3
 signer approval to resume. It refuses Cronos mainnet chain ID `25`, duplicate
-signers, a signer used as guardian, unsafe release or deposit limits, an unfunded
-tCRO deployer and overwriting an earlier record. Deposit limits default to
-`BRIDGE_TESTNET_MAX_DEPOSIT=100`, `BRIDGE_TESTNET_DAILY_DEPOSIT_LIMIT=500` and
-`BRIDGE_TESTNET_MAX_LOCKED=10000` tXTC.
+signers, a signer used as guardian or recovery admin, unsafe release or deposit
+limits or delays, an unfunded tCRO deployer and overwriting an earlier record.
+Deposit limits default to `BRIDGE_TESTNET_MAX_DEPOSIT=100`,
+`BRIDGE_TESTNET_DAILY_DEPOSIT_LIMIT=500` and `BRIDGE_TESTNET_MAX_LOCKED=10000`
+tXTC. `BRIDGE_TESTNET_RECOVERY_ADMIN` is required; the delays default to
+`BRIDGE_TESTNET_LIMIT_INCREASE_DELAY=3600` and
+`BRIDGE_TESTNET_RECOVERY_DELAY=86400` seconds.
 
 The vault recorded in `deployments/cronos-testnet.json` was deployed from the
 earlier bytecode and predates deposit limits: it has no deposit limits and its
 constructor takes seven arguments. It also predates the canonical-balance check
-in `rescueForeignToken`. Testing deposit limits on Cronos testnet
+in `rescueForeignToken`, and has none of the delays, the recovery path, the
+guardian/signer separation or the refusal of the vault and asset as
+recipients. It stays as it is; testing these features on Cronos testnet
 needs a new, separately reviewed deployment.
 
 Use `.env.example` as a variable checklist, inject the values from a private
