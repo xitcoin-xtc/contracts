@@ -97,7 +97,7 @@ abstract contract VaultSigning {
             daily,
             locked,
             false,
-            1 hours
+            CronosBridgeVault.GovernanceConfig(1 hours, address(0x7EC0), 30 days)
         );
     }
 }

@@ -80,6 +80,14 @@ export function validateCronosTestnetPlan(input) {
     throw new Error('maximum deposit amount must not exceed the maximum locked amount');
   }
   const limitIncreaseDelay = delay(input.limitIncreaseDelay, 'limit increase delay');
+  const recoveryAdmin = address(input.recoveryAdmin, 'recovery admin');
+  if (signers.some((value) => value.toLowerCase() === recoveryAdmin.toLowerCase())) {
+    throw new Error('recovery admin must be separate from the testnet signers');
+  }
+  const recoveryDelay = delay(input.recoveryDelay, 'recovery delay');
+  if (recoveryDelay < limitIncreaseDelay) {
+    throw new Error('recovery delay must not be shorter than the limit increase delay');
+  }
   return Object.freeze({
     chainId,
     routeLabel: TESTNET_ROUTE_LABEL,
@@ -93,6 +101,8 @@ export function validateCronosTestnetPlan(input) {
     maxDepositAmount,
     dailyDepositLimit,
     maxLockedAmount,
-    limitIncreaseDelay
+    limitIncreaseDelay,
+    recoveryAdmin,
+    recoveryDelay
   });
 }

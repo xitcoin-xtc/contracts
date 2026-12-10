@@ -26,6 +26,8 @@ describe('Cronos testnet deployment controls', function () {
       dailyDepositLimit: '500',
       maxLockedAmount: '10000',
       limitIncreaseDelay: '3600',
+      recoveryAdmin: '0x6666666666666666666666666666666666666666',
+      recoveryDelay: '86400',
       ...overrides
     };
   }
@@ -39,6 +41,17 @@ describe('Cronos testnet deployment controls', function () {
     expect(plan.dailyDepositLimit).to.equal(ethers.parseEther('500'));
     expect(plan.maxLockedAmount).to.equal(ethers.parseEther('10000'));
     expect(plan.limitIncreaseDelay).to.equal(3600n);
+    expect(plan.recoveryDelay).to.equal(86400n);
+  });
+
+  it('requires a separate recovery admin and a recovery delay at least as long', function () {
+    expect(() => validateCronosTestnetPlan(input({ recoveryAdmin: undefined })))
+      .to.throw('recovery admin must be a valid EVM address');
+    expect(() => validateCronosTestnetPlan(input({
+      recoveryAdmin: '0x2222222222222222222222222222222222222222'
+    }))).to.throw('recovery admin must be separate');
+    expect(() => validateCronosTestnetPlan(input({ recoveryDelay: '3599' })))
+      .to.throw('must not be shorter');
   });
 
   it('requires a positive delay of at most 365 days', function () {
@@ -101,7 +114,7 @@ describe('Cronos testnet deployment controls', function () {
       ethers.parseEther('50'),
       ethers.parseEther('500'),
       true,
-      3600n
+      [3600n, '0x6666666666666666666666666666666666666666', 2592000n]
     );
     expect(await token.symbol()).to.equal('tXTC');
     expect(await token.totalSupply()).to.equal(ethers.parseEther('1000'));

@@ -1067,14 +1067,14 @@ contract VaultSecurityInvariantTest is BridgeTestBase {
         vault = new CronosBridgeVault(
             token, keccak256("synthetic-route"), signers, GUARDIAN,
             1_000, 5_000, 1_000, 5_000, 100_000, false,
-            1 hours
+            CronosBridgeVault.GovernanceConfig(1 hours, address(0x7EC0), 30 days)
         );
         // Same chain, same asset, same route and same initial signers: only the
         // EIP-712 verifying contract differs.
         otherVault = new CronosBridgeVault(
             token, keccak256("synthetic-route"), signers, GUARDIAN,
             1_000, 5_000, 1_000, 5_000, 100_000, false,
-            1 hours
+            CronosBridgeVault.GovernanceConfig(1 hours, address(0x7EC0), 30 days)
         );
         token.mint(address(vault), INITIAL_BALANCE);
         token.mint(address(otherVault), OTHER_VAULT_BALANCE);

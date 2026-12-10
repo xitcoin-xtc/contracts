@@ -45,6 +45,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         keccak256("RESCUE_FOREIGN_TOKEN");
     bytes32 public constant ACTION_UPDATE_DEPOSIT_LIMITS =
         keccak256("UPDATE_DEPOSIT_LIMITS");
+    bytes32 public constant ACTION_CANCEL_RECOVERY =
+        keccak256("CANCEL_RECOVERY");
 
     /// @notice Window after `executableAt` in which a queued action can still
     ///         be executed. A queued action not executed in time lapses.
@@ -57,6 +59,12 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice Minimum wait between a quorum approving a limit increase or a
     ///         guardian change and that change taking effect.
     uint256 public immutable limitIncreaseDelay;
+    /// @notice Account allowed to propose a signer rotation when the quorum is
+    ///         lost (intended: the XTC timelock controlled by the 2-of-3 Safe).
+    ///         It can do nothing else: no release, no limit, no guardian.
+    address public immutable recoveryAdmin;
+    /// @notice Wait between a recovery proposal and its execution.
+    uint256 public immutable recoveryDelay;
 
     /// @dev A quorum action waiting for `limitIncreaseDelay`. `executableAt`
     ///      is zero when nothing is queued. `governanceNonce` is the nonce the
@@ -74,6 +82,21 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint256 dailyDepositLimit;
         uint256 maxLockedAmount;
         uint256 governanceNonce;
+        uint64 signerSetVersion;
+        uint256 executableAt;
+    }
+
+    /// @dev Constructor settings for the delays and the recovery path.
+    ///      `limitIncreaseDelay` must be non-zero and `recoveryDelay` at least
+    ///      as long; both at most `MAX_DELAY`.
+    struct GovernanceConfig {
+        uint256 limitIncreaseDelay;
+        address recoveryAdmin;
+        uint256 recoveryDelay;
+    }
+
+    struct QueuedRecovery {
+        address[3] newSigners;
         uint64 signerSetVersion;
         uint256 executableAt;
     }
@@ -118,6 +141,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     QueuedDepositLimits public queuedDepositLimits;
     /// @notice Guardian change waiting for its delay, if any.
     QueuedGuardianChange public queuedGuardianChange;
+    QueuedRecovery private _queuedRecovery;
 
     error InvalidAddress();
     error InvalidAmount();
@@ -147,6 +171,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     error QueueDelayNotElapsed();
     error QueuedActionExpired();
     error QueuedActionStale();
+    error UnauthorizedRecoveryAdmin();
 
     event Deposited(
         bytes32 indexed depositId,
@@ -219,6 +244,15 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint256 indexed governanceNonce,
         uint256 executableAt
     );
+    event RecoveryRotationProposed(
+        address signerOne,
+        address signerTwo,
+        address signerThree,
+        uint64 indexed signerSetVersion,
+        uint256 executableAt
+    );
+    event RecoveryRotationCancelled(address indexed cancelledBy);
+    event RecoveryRotationExecuted(uint64 indexed signerSetVersion);
     event GuardianChangeCancelled(
         uint256 indexed governanceNonce,
         address indexed cancelledBy
@@ -235,13 +269,14 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint256 initialDailyDepositLimit,
         uint256 initialMaxLockedAmount,
         bool startPaused,
-        uint256 initialLimitIncreaseDelay
+        GovernanceConfig memory governance
     ) EIP712(EIP712_NAME, EIP712_VERSION) {
         if (address(canonicalAsset) == address(0)) revert InvalidAddress();
         if (canonicalRouteId == bytes32(0)) revert InvalidRoute();
         if (
-            initialLimitIncreaseDelay == 0 ||
-            initialLimitIncreaseDelay > MAX_DELAY
+            governance.limitIncreaseDelay == 0 ||
+            governance.recoveryDelay < governance.limitIncreaseDelay ||
+            governance.recoveryDelay > MAX_DELAY
         ) revert InvalidDelay();
         _validateLimits(initialMaxReleaseAmount, initialDailyReleaseLimit);
         _validateDepositLimits(
@@ -252,7 +287,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
 
         asset = canonicalAsset;
         routeId = canonicalRouteId;
-        limitIncreaseDelay = initialLimitIncreaseDelay;
+        limitIncreaseDelay = governance.limitIncreaseDelay;
+        recoveryDelay = governance.recoveryDelay;
         // Validated after `asset` is set: the rule also refuses the asset.
         if (!_isValidRecipient(initialGuardian)) revert InvalidAddress();
         guardian = initialGuardian;
@@ -264,6 +300,11 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
 
         _setSigners(initialSigners);
         if (isSigner[initialGuardian]) revert GuardianIsSigner();
+        if (
+            !_isValidRecipient(governance.recoveryAdmin) ||
+            isSigner[governance.recoveryAdmin]
+        ) revert InvalidAddress();
+        recoveryAdmin = governance.recoveryAdmin;
         signerSetVersion = 1;
         if (startPaused) _pause();
     }
@@ -442,6 +483,105 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             newSigners[2],
             consumedNonce
         );
+    }
+
+    /// @notice Returns the pending recovery rotation, if any. `executableAt`
+    ///         is zero when none is pending. The proposal is void once the
+    ///         signer set moves past `signerSetVersion`.
+    function queuedRecovery()
+        external
+        view
+        returns (
+            address[3] memory newSigners,
+            uint64 basedOnSignerSetVersion,
+            uint256 executableAt
+        )
+    {
+        QueuedRecovery memory queued = _queuedRecovery;
+        return (
+            queued.newSigners,
+            queued.signerSetVersion,
+            queued.executableAt
+        );
+    }
+
+    /// @notice Proposes a full signer rotation without the signer quorum, for
+    ///         the case where two signer keys are lost.
+    /// @dev Only `recoveryAdmin`. Executable after `recoveryDelay`, within
+    ///      `QUEUE_GRACE_PERIOD`, and only if no other rotation happened in
+    ///      between. The guardian or the current quorum can cancel it. A new
+    ///      proposal replaces the previous one and restarts the delay.
+    function proposeRecoveryRotation(address[3] calldata newSigners) external {
+        if (msg.sender != recoveryAdmin) revert UnauthorizedRecoveryAdmin();
+        _validateSigners(newSigners);
+        _requireGuardianOutside(guardian, newSigners);
+
+        uint256 executableAt = block.timestamp + recoveryDelay;
+        _queuedRecovery = QueuedRecovery({
+            newSigners: newSigners,
+            signerSetVersion: signerSetVersion,
+            executableAt: executableAt
+        });
+        emit RecoveryRotationProposed(
+            newSigners[0],
+            newSigners[1],
+            newSigners[2],
+            signerSetVersion,
+            executableAt
+        );
+    }
+
+    /// @notice Applies a pending recovery rotation once its delay has passed.
+    ///         Anyone may call it, also while the vault is paused.
+    function executeRecoveryRotation() external {
+        QueuedRecovery memory queued = _queuedRecovery;
+        if (queued.executableAt == 0) revert NothingQueued();
+        if (queued.signerSetVersion != signerSetVersion) {
+            revert QueuedActionStale();
+        }
+        _checkTiming(queued.executableAt);
+        // The guardian may have changed since the proposal.
+        _requireGuardianOutside(guardian, queued.newSigners);
+        delete _queuedRecovery;
+
+        _setSigners(queued.newSigners);
+        ++signerSetVersion;
+
+        emit SignersRotated(
+            signerSetVersion,
+            queued.newSigners[0],
+            queued.newSigners[1],
+            queued.newSigners[2],
+            governanceNonce
+        );
+        emit RecoveryRotationExecuted(signerSetVersion);
+    }
+
+    /// @notice Lets the guardian cancel a pending recovery rotation.
+    function cancelRecoveryRotation() external {
+        if (msg.sender != guardian) revert UnauthorizedGuardian();
+        if (_queuedRecovery.executableAt == 0) revert NothingQueued();
+        delete _queuedRecovery;
+        emit RecoveryRotationCancelled(msg.sender);
+    }
+
+    /// @notice Lets the current signer quorum cancel a pending recovery
+    ///         rotation. The approval binds the proposed signer set.
+    function vetoRecoveryRotation(
+        uint256 nonce,
+        uint256 deadline,
+        bytes[] calldata signatures
+    ) external {
+        if (_queuedRecovery.executableAt == 0) revert NothingQueued();
+        _authorizeControl(
+            ACTION_CANCEL_RECOVERY,
+            keccak256(abi.encode(_queuedRecovery.newSigners)),
+            nonce,
+            deadline,
+            signatures
+        );
+        delete _queuedRecovery;
+        emit RecoveryRotationCancelled(msg.sender);
     }
 
     /// @notice Updates per-release and daily release limits by signer quorum.
@@ -774,6 +914,10 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         if (queuedSignerSetVersion != signerSetVersion) {
             revert QueuedActionStale();
         }
+        _checkTiming(executableAt);
+    }
+
+    function _checkTiming(uint256 executableAt) internal view {
         if (block.timestamp < executableAt) revert QueueDelayNotElapsed();
         if (block.timestamp > executableAt + QUEUE_GRACE_PERIOD) {
             revert QueuedActionExpired();
