@@ -27,7 +27,12 @@
       "guardian": "0x8c88dC1A17e5aaC97C5132D3daeb951e974D8368",
       "max_release_amount": "100000000000000000000",
       "daily_release_limit": "500000000000000000000",
-      "paused_at_deployment": true
+      "paused_at_deployment": true,
+      "status": {
+        "paused": false,
+        "checked_on": "2026-12-11",
+        "bytecode": "earlier version: no deposit limits, no delay on limit increases or guardian changes, no signer recovery, no guardian/signer separation, vault and asset accepted as recipients"
+      }
     }
   }
 }
