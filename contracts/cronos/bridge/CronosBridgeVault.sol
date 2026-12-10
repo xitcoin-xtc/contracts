@@ -314,6 +314,19 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         return _signers;
     }
 
+    /// @notice Burn identifier under which an unsettled deposit is refunded.
+    /// @dev A deposit that Xitcoin cannot settle (for example a recipient the
+    ///      chain refuses) is refunded through the ordinary `release`, signed
+    ///      by the quorum with this value as `sourceBurnId`, the depositor as
+    ///      recipient and the deposited amount. `processedBurns` then allows
+    ///      at most one refund per deposit. The tag keeps these identifiers
+    ///      apart from native burn identifiers. Signers must sign a refund only
+    ///      once Xitcoin has recorded the deposit as refunded and will never
+    ///      mint it.
+    function refundBurnId(bytes32 depositId) external pure returns (bytes32) {
+        return keccak256(abi.encode("XITCOIN_BRIDGE_REFUND_V1", depositId));
+    }
+
     /// @notice Returns the canonical XTC currently available for releases.
     function availableLiquidity() external view returns (uint256) {
         return asset.balanceOf(address(this));

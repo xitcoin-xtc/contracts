@@ -1194,6 +1194,41 @@ describe('CronosBridgeVault', function () {
     });
   });
 
+  describe('refund of an unsettled deposit', function () {
+    it('refunds a deposit once through release with its refund burn id', async function () {
+      const amount = ethers.parseEther('20');
+      const transaction = await approveAndDeposit(amount);
+      const receipt = await transaction.wait();
+      const depositId = receipt.logs
+        .map((log) => vault.interface.parseLog(log))
+        .find((parsed) => parsed?.name === 'Deposited').args.depositId;
+
+      const expected = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ['string', 'bytes32'],
+          ['XITCOIN_BRIDGE_REFUND_V1', depositId]
+        )
+      );
+      const sourceBurnId = await vault.refundBurnId(depositId);
+      expect(sourceBurnId).to.equal(expected);
+      expect(sourceBurnId).to.not.equal(depositId);
+
+      const userBefore = await token.balanceOf(user.address);
+      const signed = await signRelease({ sourceBurnId, to: user.address, amount });
+      await expect(
+        vault.release(sourceBurnId, user.address, amount, 1, signed.expiry, signed.signatures)
+      )
+        .to.emit(vault, 'Released')
+        .withArgs(sourceBurnId, user.address, amount, 1n);
+      expect(await token.balanceOf(user.address)).to.equal(userBefore + amount);
+
+      const again = await signRelease({ sourceBurnId, to: user.address, amount });
+      await expect(
+        vault.release(sourceBurnId, user.address, amount, 1, again.expiry, again.signatures)
+      ).to.be.revertedWithCustomError(vault, 'BurnAlreadyProcessed');
+    });
+  });
+
   describe('deposit limits', function () {
     it('accepts exactly the per-deposit maximum and rejects one unit more', async function () {
       await token.connect(user).approve(await vault.getAddress(), maxDeposit + 1n);
