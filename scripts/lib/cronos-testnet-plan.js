@@ -79,10 +79,16 @@ export function validateCronosTestnetPlan(input) {
   if (maxDepositAmount > maxLockedAmount) {
     throw new Error('maximum deposit amount must not exceed the maximum locked amount');
   }
+  if (maxDepositAmount > maxReleaseAmount) {
+    throw new Error('maximum deposit amount must not exceed the maximum release amount');
+  }
   const limitIncreaseDelay = delay(input.limitIncreaseDelay, 'limit increase delay');
   const recoveryAdmin = address(input.recoveryAdmin, 'recovery admin');
   if (signers.some((value) => value.toLowerCase() === recoveryAdmin.toLowerCase())) {
     throw new Error('recovery admin must be separate from the testnet signers');
+  }
+  if (recoveryAdmin.toLowerCase() === guardian.toLowerCase()) {
+    throw new Error('recovery admin must be separate from the guardian');
   }
   const recoveryDelay = delay(input.recoveryDelay, 'recovery delay');
   if (recoveryDelay < limitIncreaseDelay) {

@@ -50,6 +50,9 @@ describe('Cronos testnet deployment controls', function () {
     expect(() => validateCronosTestnetPlan(input({
       recoveryAdmin: '0x2222222222222222222222222222222222222222'
     }))).to.throw('recovery admin must be separate');
+    expect(() => validateCronosTestnetPlan(input({
+      recoveryAdmin: '0x4444444444444444444444444444444444444444'
+    }))).to.throw('recovery admin must be separate from the guardian');
     expect(() => validateCronosTestnetPlan(input({ recoveryDelay: '3599' })))
       .to.throw('must not be shorter');
   });
@@ -95,6 +98,11 @@ describe('Cronos testnet deployment controls', function () {
       maxDepositAmount: '100',
       maxLockedAmount: '99'
     }))).to.throw('must not exceed the maximum locked amount');
+    expect(() => validateCronosTestnetPlan(input({
+      maxDepositAmount: '101',
+      dailyDepositLimit: '500',
+      maxReleaseAmount: '100'
+    }))).to.throw('must not exceed the maximum release amount');
   });
 
   it('deploys a fixed-supply tXTC asset and compatible vault locally', async function () {
