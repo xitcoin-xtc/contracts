@@ -97,6 +97,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     error DepositLimitExceeded();
     error DailyDepositLimitExceeded();
     error LockedAmountCapExceeded();
+    error GuardianIsSigner();
 
     event Deposited(
         bytes32 indexed depositId,
@@ -158,7 +159,6 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ) EIP712(EIP712_NAME, EIP712_VERSION) {
         if (address(canonicalAsset) == address(0)) revert InvalidAddress();
         if (canonicalRouteId == bytes32(0)) revert InvalidRoute();
-        if (!_isValidRecipient(initialGuardian)) revert InvalidAddress();
         _validateLimits(initialMaxReleaseAmount, initialDailyReleaseLimit);
         _validateDepositLimits(
             initialMaxDepositAmount,
@@ -168,6 +168,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
 
         asset = canonicalAsset;
         routeId = canonicalRouteId;
+        // Validated after `asset` is set: the rule also refuses the asset.
+        if (!_isValidRecipient(initialGuardian)) revert InvalidAddress();
         guardian = initialGuardian;
         maxReleaseAmount = initialMaxReleaseAmount;
         dailyReleaseLimit = initialDailyReleaseLimit;
@@ -176,6 +178,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         maxLockedAmount = initialMaxLockedAmount;
 
         _setSigners(initialSigners);
+        if (isSigner[initialGuardian]) revert GuardianIsSigner();
         signerSetVersion = 1;
         if (startPaused) _pause();
     }
@@ -335,6 +338,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         bytes[] calldata signatures
     ) external {
         _validateSigners(newSigners);
+        _requireGuardianOutside(guardian, newSigners);
         uint256 consumedNonce = _authorizeControl(
             ACTION_ROTATE_SIGNERS,
             keccak256(abi.encode(newSigners)),
@@ -436,6 +440,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         bytes[] calldata signatures
     ) external {
         if (!_isValidRecipient(newGuardian)) revert InvalidAddress();
+        if (isSigner[newGuardian]) revert GuardianIsSigner();
         uint256 consumedNonce = _authorizeControl(
             ACTION_CHANGE_GUARDIAN,
             keccak256(abi.encode(newGuardian)),
@@ -590,7 +595,18 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         }
     }
 
-    function _validateSigners(address[3] memory candidateSigners) internal pure {
+    function _requireGuardianOutside(
+        address candidateGuardian,
+        address[3] memory candidateSigners
+    ) internal pure {
+        for (uint256 i = 0; i < candidateSigners.length; ++i) {
+            if (candidateSigners[i] == candidateGuardian) {
+                revert GuardianIsSigner();
+            }
+        }
+    }
+
+    function _validateSigners(address[3] memory candidateSigners) internal view {
         for (uint256 i = 0; i < candidateSigners.length; ++i) {
             if (!_isValidRecipient(candidateSigners[i])) {
                 revert InvalidSignerSet();
@@ -632,7 +648,14 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         }
     }
 
-    function _isValidRecipient(address account) internal pure returns (bool) {
-        return account != address(0) && account != DEAD_ADDRESS;
+    /// @dev Shared by deposits, releases and every configured address. The
+    ///      vault itself and the canonical asset contract are refused, as the
+    ///      Xitcoin side refuses them: XTC sent to either would be stuck.
+    function _isValidRecipient(address account) internal view returns (bool) {
+        return
+            account != address(0) &&
+            account != DEAD_ADDRESS &&
+            account != address(this) &&
+            account != address(asset);
     }
 }

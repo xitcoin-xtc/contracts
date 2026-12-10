@@ -335,6 +335,82 @@ describe('CronosBridgeVault', function () {
     });
   });
 
+  describe('recipient rule', function () {
+    it('refuses the vault and the asset as deposit recipients', async function () {
+      const amount = ethers.parseEther('1');
+      await token.connect(user).approve(await vault.getAddress(), amount * 2n);
+      for (const target of [await vault.getAddress(), await token.getAddress()]) {
+        await expect(vault.connect(user).deposit(amount, target))
+          .to.be.revertedWithCustomError(vault, 'InvalidAddress');
+      }
+      expect(await vault.depositNonce()).to.equal(0n);
+    });
+
+    it('refuses the vault and the asset as release recipients', async function () {
+      const amount = ethers.parseEther('1');
+      for (const [index, target] of [
+        await vault.getAddress(),
+        await token.getAddress()
+      ].entries()) {
+        const sourceBurnId = ethers.id(`self-recipient-${index}`);
+        const signed = await signRelease({ sourceBurnId, to: target, amount });
+        await expect(
+          vault.release(sourceBurnId, target, amount, 1, signed.expiry, signed.signatures)
+        ).to.be.revertedWithCustomError(vault, 'InvalidAddress');
+        expect(await vault.processedBurns(sourceBurnId)).to.equal(false);
+      }
+    });
+  });
+
+  describe('guardian separation', function () {
+    it('refuses a guardian that is also a signer at deployment', async function () {
+      const Vault = await ethers.getContractFactory('CronosBridgeVault');
+      await expect(
+        Vault.deploy(
+          await token.getAddress(),
+          routeId,
+          [signerOne.address, signerTwo.address, signerThree.address],
+          signerTwo.address,
+          maxRelease,
+          dailyLimit,
+          maxDeposit,
+          dailyDepositLimit,
+          maxLocked,
+          false
+        )
+      ).to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
+    });
+
+    it('refuses a rotation that includes the guardian', async function () {
+      const newSigners = [replacementOne.address, guardian.address, replacementThree.address];
+      const payloadHash = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(['address[3]'], [newSigners])
+      );
+      const control = await signControl({
+        action: await vault.ACTION_ROTATE_SIGNERS(),
+        payloadHash
+      });
+      await expect(
+        vault.rotateSigners(newSigners, control.nonce, control.expiry, control.signatures)
+      ).to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
+      expect(await vault.governanceNonce()).to.equal(0n);
+    });
+
+    it('refuses a current signer as the new guardian', async function () {
+      const payloadHash = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(['address'], [signerThree.address])
+      );
+      const control = await signControl({
+        action: await vault.ACTION_CHANGE_GUARDIAN(),
+        payloadHash
+      });
+      await expect(
+        vault.changeGuardian(signerThree.address, control.nonce, control.expiry, control.signatures)
+      ).to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
+      expect(await vault.guardian()).to.equal(guardian.address);
+    });
+  });
+
   describe('releases', function () {
     it('releases XTC after two distinct signer approvals', async function () {
       const sourceBurnId = ethers.id('xitcoin-burn-1');
