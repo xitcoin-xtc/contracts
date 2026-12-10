@@ -83,7 +83,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///         approval of the previous set no longer applies.
     ///         `RecoveryAdmin`: cancelled by the recovery admin
     ///         (`cancelledBy`). `GuardianChanged`: a new guardian took office,
-    ///         and every pending increase or rotation restarts under it.
+    ///         and every pending increase or resume restarts under it.
     enum CancelReason {
         Guardian,
         Superseded,
@@ -115,12 +115,13 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     }
 
     /// @dev `id` is the governance nonce consumed by the approval that
-    ///      queued the action, or the recovery proposal number.
-    ///      `executableAt` is zero when the slot is empty.
+    ///      queued the action, or the recovery proposal number. `queued`
+    ///      marks an occupied slot.
     struct QueueSlot {
         uint256 id;
-        uint64 signerSetVersion;
         uint256 executableAt;
+        uint64 signerSetVersion;
+        bool queued;
     }
 
     struct QueuedReleaseLimits {
@@ -183,14 +184,29 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice Number of recovery proposals made so far; the latest one is
     ///         `recoveryProposalCount`.
     uint256 public recoveryProposalCount;
-    /// @notice Last time the guardian cancelled a recovery proposal.
-    uint256 public lastGuardianRecoveryCancelAt;
+    /// @notice Earliest time the guardian may cancel a recovery proposal
+    ///         again (zero: now).
+    uint256 public guardianRecoveryCancelAvailableAt;
 
     QueuedReleaseLimits private _releaseQueue;
     QueuedDepositLimits private _depositQueue;
     QueuedGuardianChange private _guardianQueue;
     QueuedSignerRotation private _rotationQueue;
     QueuedRecovery private _recoveryQueue;
+    QueueSlot private _resumeQueue;
+
+    /// @notice True while the vault is paused by the guardian. Only the
+    ///         guardian (`unpause`) or a queued quorum resume
+    ///         (`executeResume`) lifts the pause; meanwhile the quorum cannot
+    ///         veto a recovery proposal.
+    bool public pausedByGuardian;
+    /// @notice After a quorum veto, the recovery admin cannot propose again
+    ///         before this time (`recoveryDelay` after the veto).
+    uint256 public recoveryProposalBlockedUntil;
+    /// @dev Earliest time the recovery admin may cancel again, per control
+    ///      action (zero: now).
+    mapping(bytes32 action => uint256 availableAt)
+        private _recoveryAdminCancelAvailableAt;
 
     error InvalidAddress();
     error InvalidAmount();
@@ -225,6 +241,10 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     error UnauthorizedRecoveryAdmin();
     error GuardianCancelLimitReached();
     error UnauthorizedCanceller();
+    error RecoveryAdminCancelLimitReached();
+    error RecoveryProposalBlocked();
+    error VetoDisabledWhilePaused();
+    error RecoveryInProgress();
 
     event Deposited(
         bytes32 indexed depositId,
@@ -241,6 +261,11 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint64 signerSetVersion
     );
     event VaultPaused(address indexed guardian);
+    /// @notice The guardian lifted the pause.
+    event VaultUnpaused(address indexed guardian);
+    /// @notice A quorum resume approved with `governanceNonce` is queued.
+    event ResumeQueued(uint256 indexed governanceNonce, uint256 executableAt);
+    /// @notice The queued resume approved with `governanceNonce` was applied.
     event VaultResumed(uint256 indexed governanceNonce);
     event ForeignTokenRescued(
         address indexed token,
@@ -555,13 +580,33 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     }
 
     /// @notice Allows the guardian to stop deposits and releases immediately.
+    /// @dev Also accepted while the vault is paused for another reason (the
+    ///      `startPaused` deployment), so that the guardian takes the pause
+    ///      over: only the guardian or a queued quorum resume lifts it, and
+    ///      the quorum veto on recovery is disabled.
     function pause() external {
-        if (msg.sender != guardian) revert UnauthorizedGuardian();
-        _pause();
+        _onlyGuardian();
+        if (pausedByGuardian) revert EnforcedPause();
+        pausedByGuardian = true;
+        if (!paused()) _pause();
         emit VaultPaused(msg.sender);
     }
 
-    /// @notice Resumes the vault after current bridge signer approval.
+    /// @notice Lets the guardian lift the pause immediately. A queued quorum
+    ///         resume becomes pointless and is removed.
+    function unpause() external whenPaused {
+        _onlyGuardian();
+        pausedByGuardian = false;
+        _dropResume(CancelReason.Superseded);
+        _unpause();
+        emit VaultUnpaused(msg.sender);
+    }
+
+    /// @notice Queues a resume approved by the current signer quorum.
+    /// @dev Executed with `executeResume` after `limitIncreaseDelay`; the
+    ///      guardian and the recovery admin can cancel it meanwhile. Stolen
+    ///      signer keys therefore cannot lift a pause and release in the same
+    ///      transaction. A later approval replaces the queued resume.
     function resume(
         uint256 nonce,
         uint256 deadline,
@@ -574,33 +619,54 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             deadline,
             signatures
         );
+        _dropResume(CancelReason.Superseded);
+        uint256 executableAt = block.timestamp + limitIncreaseDelay;
+        _resumeQueue = _newSlot(consumedNonce, executableAt);
+        emit ResumeQueued(consumedNonce, executableAt);
+    }
+
+    /// @notice Applies a queued resume once its delay has passed. Anyone may
+    ///         call it.
+    /// @param queuedNonce Governance nonce that queued the resume.
+    function executeResume(uint256 queuedNonce) external whenPaused {
+        _checkQueued(_resumeQueue, queuedNonce, false);
+        delete _resumeQueue;
+        pausedByGuardian = false;
         _unpause();
-        emit VaultResumed(consumedNonce);
+        emit VaultResumed(queuedNonce);
+    }
+
+    /// @notice Lets the guardian or the recovery admin cancel a queued resume.
+    function cancelResume() external {
+        if (!_resumeQueue.queued) revert NothingQueued();
+        CancelReason reason = _cancellerReason(ACTION_RESUME);
+        _dropResume(reason);
     }
 
 
     // ------------------------------------------------------------------
     // Governance: delays and containment
     //
-    // A quorum approval that raises a limit, replaces the guardian or rotates
-    // the signers is queued for `limitIncreaseDelay` and can be executed by
-    // anyone afterwards. During the delay the guardian can cancel a queued
-    // limit increase or signer rotation and pause, and the recovery admin can
-    // cancel any of the three, including a guardian change. When a new
-    // guardian takes office, every pending increase and rotation is dropped,
-    // so the new guardian (and the recovery admin) always have a full delay.
-    // Stolen signer keys are therefore contained by the delays, the guardian
-    // and the recovery admin, not prevented: two stolen keys can still
-    // release up to the limits in force, resume after a pause and veto a
-    // recovery proposal. Recovery covers lost keys.
+    // A quorum approval that raises a limit, replaces the guardian, rotates
+    // the signers or resumes the vault is queued for `limitIncreaseDelay` and
+    // can be executed by anyone afterwards. During the delay the guardian can
+    // cancel a queued limit increase, rotation or resume, and the recovery
+    // admin can cancel any of them, including a guardian change, at most once
+    // per kind every `2 * limitIncreaseDelay`. A new guardian gets a full
+    // delay on pending increases and resumes. Two stolen signer keys can
+    // still release up to the limits in force until the guardian pauses;
+    // while the guardian holds the pause they cannot veto a recovery, and
+    // while a recovery is under way they cannot rotate the signers or
+    // replace the guardian (`recoveryProtected`).
     // ------------------------------------------------------------------
 
     /// @notice Queues a rotation of all three bridge signers approved by the
     ///         current quorum.
     /// @dev Executed with `executeSignerRotation` after `limitIncreaseDelay`.
     ///      The guardian can cancel it; a later rotation approval replaces
-    ///      it; a recovery voids it. The new set must keep the guardian and
-    ///      the recovery admin outside the signers.
+    ///      it; a recovery voids it. A queued guardian change is kept. The
+    ///      new set must keep the guardian and the recovery admin outside the
+    ///      signers, at approval and at execution.
     function rotateSigners(
         address[3] calldata newSigners,
         uint256 nonce,
@@ -624,7 +690,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @param queuedNonce Governance nonce that queued the rotation.
     function executeSignerRotation(uint256 queuedNonce) external {
         QueuedSignerRotation memory queued = _rotationQueue;
-        _checkQueued(queued.slot, queuedNonce);
+        _checkQueued(queued.slot, queuedNonce, false);
+        if (recoveryProtected()) revert RecoveryInProgress();
         _requireSeparation(queued.newSigners, guardian);
         delete _rotationQueue;
         _replaceSigners(queued.newSigners);
@@ -640,8 +707,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice Lets the guardian or the recovery admin cancel a queued signer
     ///         rotation.
     function cancelSignerRotation() external {
-        CancelReason reason = _cancellerReason();
-        if (_rotationQueue.slot.executableAt == 0) revert NothingQueued();
+        if (!_rotationQueue.slot.queued) revert NothingQueued();
+        CancelReason reason = _cancellerReason(ACTION_ROTATE_SIGNERS);
         _dropRotation(reason);
     }
 
@@ -683,7 +750,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @param queuedNonce Governance nonce that queued the increase.
     function executeLimitIncrease(uint256 queuedNonce) external whenNotPaused {
         QueuedReleaseLimits memory queued = _releaseQueue;
-        _checkQueued(queued.slot, queuedNonce);
+        _checkQueued(queued.slot, queuedNonce, false);
         if (queued.maxReleaseAmount < maxDepositAmount) revert InvalidAmount();
         delete _releaseQueue;
         maxReleaseAmount = queued.maxReleaseAmount;
@@ -698,8 +765,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice Lets the guardian or the recovery admin cancel a queued release
     ///         limit increase.
     function cancelLimitIncrease() external {
-        CancelReason reason = _cancellerReason();
-        if (_releaseQueue.slot.executableAt == 0) revert NothingQueued();
+        if (!_releaseQueue.slot.queued) revert NothingQueued();
+        CancelReason reason = _cancellerReason(ACTION_UPDATE_LIMITS);
         _dropRelease(reason);
     }
 
@@ -756,7 +823,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint256 queuedNonce
     ) external whenNotPaused {
         QueuedDepositLimits memory queued = _depositQueue;
-        _checkQueued(queued.slot, queuedNonce);
+        _checkQueued(queued.slot, queuedNonce, false);
         if (queued.maxDepositAmount > maxReleaseAmount) {
             revert InvalidDepositLimits();
         }
@@ -775,17 +842,19 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice Lets the guardian or the recovery admin cancel a queued deposit
     ///         limit increase.
     function cancelDepositLimitIncrease() external {
-        CancelReason reason = _cancellerReason();
-        if (_depositQueue.slot.executableAt == 0) revert NothingQueued();
+        if (!_depositQueue.slot.queued) revert NothingQueued();
+        CancelReason reason = _cancellerReason(ACTION_UPDATE_DEPOSIT_LIMITS);
         _dropDeposit(reason);
     }
 
-    /// @notice Lets the recovery admin cancel a queued guardian change. The
-    ///         guardian itself cannot: a lost or hostile guardian must stay
-    ///         replaceable by the quorum.
+    /// @notice Lets the recovery admin cancel a queued guardian change, at
+    ///         most once every `2 * limitIncreaseDelay`. The guardian itself
+    ///         cannot: a lost or hostile guardian must stay replaceable by the
+    ///         quorum.
     function cancelGuardianChange() external {
         if (msg.sender != recoveryAdmin) revert UnauthorizedCanceller();
-        if (_guardianQueue.slot.executableAt == 0) revert NothingQueued();
+        if (!_guardianQueue.slot.queued) revert NothingQueued();
+        _useRecoveryAdminCancel(ACTION_CHANGE_GUARDIAN);
         _dropGuardianChange(CancelReason.RecoveryAdmin);
     }
 
@@ -797,8 +866,10 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///      withdraws it. The guardian cannot cancel its own replacement, so
     ///      a lost or hostile guardian can always be replaced by the quorum;
     ///      the recovery admin can cancel it (`cancelGuardianChange`). When it
-    ///      executes, queued limit increases and signer rotations are dropped
-    ///      and the guardian's recovery-cancel allowance is reset.
+    ///      executes, queued limit increases and resumes are dropped and the
+    ///      guardian's recovery-cancel allowance is reset; a queued signer
+    ///      rotation is kept. It survives a signer rotation executed in
+    ///      between, and separation is checked again at execution.
     function changeGuardian(
         address newGuardian,
         uint256 nonce,
@@ -821,7 +892,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         }
         uint256 executableAt = block.timestamp + limitIncreaseDelay;
         _guardianQueue = QueuedGuardianChange({
-            slot: QueueSlot(consumedNonce, signerSetVersion, executableAt),
+            slot: _newSlot(consumedNonce, executableAt),
             newGuardian: newGuardian
         });
         emit GuardianChangeQueued(newGuardian, consumedNonce, executableAt);
@@ -832,7 +903,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @param queuedNonce Governance nonce that queued the change.
     function executeGuardianChange(uint256 queuedNonce) external {
         QueuedGuardianChange memory queued = _guardianQueue;
-        _checkQueued(queued.slot, queuedNonce);
+        _checkQueued(queued.slot, queuedNonce, true);
+        if (recoveryProtected()) revert RecoveryInProgress();
         _requireSeparation(_signers, queued.newGuardian);
         delete _guardianQueue;
 
@@ -852,8 +924,9 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice Proposes a new signer set and guardian without the signer
     ///         quorum, for the case where two signer keys are lost.
     /// @dev Only `recoveryAdmin`. Executable by anyone after `recoveryDelay`,
-    ///      within `QUEUE_GRACE_PERIOD`. The current quorum can veto it at any
-    ///      time; the guardian can cancel at most one proposal per
+    ///      within `QUEUE_GRACE_PERIOD`. The current quorum can veto it unless
+    ///      the guardian holds the pause, and a veto bars new proposals for
+    ///      `recoveryDelay`; the guardian can cancel at most one proposal per
     ///      `2 * recoveryDelay` (reset when the guardian changes), so a hostile
     ///      guardian can delay a recovery but not block it, and the proposal
     ///      replaces that guardian. The recovery admin's own execution delay
@@ -866,6 +939,9 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         address newGuardian
     ) external {
         if (msg.sender != recoveryAdmin) revert UnauthorizedRecoveryAdmin();
+        if (block.timestamp < recoveryProposalBlockedUntil) {
+            revert RecoveryProposalBlocked();
+        }
         _validateSigners(newSigners);
         _requireSeparation(newSigners, newGuardian);
 
@@ -873,7 +949,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint256 proposalId = ++recoveryProposalCount;
         uint256 executableAt = block.timestamp + recoveryDelay;
         _recoveryQueue = QueuedRecovery({
-            slot: QueueSlot(proposalId, signerSetVersion, executableAt),
+            slot: _newSlot(proposalId, executableAt),
             newSigners: newSigners,
             newGuardian: newGuardian
         });
@@ -892,10 +968,11 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///         while the vault is paused, so the new quorum can then resume.
     function executeRecoveryRotation(uint256 proposalId) external {
         QueuedRecovery memory queued = _recoveryQueue;
-        _checkQueued(queued.slot, proposalId);
+        _checkQueued(queued.slot, proposalId, false);
         _requireSeparation(queued.newSigners, queued.newGuardian);
         delete _recoveryQueue;
 
+        _dropGuardianChange(CancelReason.SignerSetChanged);
         _replaceSigners(queued.newSigners);
         _installGuardian(queued.newGuardian);
         emit RecoveryRotationExecuted(
@@ -912,27 +989,33 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///         `2 * recoveryDelay`.
     function cancelRecoveryRotation() external {
         _onlyGuardian();
-        if (_recoveryQueue.slot.executableAt == 0) revert NothingQueued();
-        uint256 last = lastGuardianRecoveryCancelAt;
-        if (last != 0 && block.timestamp < last + 2 * recoveryDelay) {
+        if (!_recoveryQueue.slot.queued) revert NothingQueued();
+        if (block.timestamp < guardianRecoveryCancelAvailableAt) {
             revert GuardianCancelLimitReached();
         }
-        lastGuardianRecoveryCancelAt = block.timestamp;
+        guardianRecoveryCancelAvailableAt = block.timestamp + 2 * recoveryDelay;
         _dropRecovery(CancelReason.Guardian);
     }
 
     /// @notice Lets the current signer quorum cancel the pending recovery
-    ///         proposal. The approval binds the proposal id:
-    ///         `payloadHash = keccak256(abi.encode(proposalId))`.
+    ///         proposal. The approval binds a proposal id:
+    ///         `payloadHash = keccak256(abi.encode(proposalId))`, and cancels
+    ///         the pending proposal if its id is `proposalId` or a later one,
+    ///         so a new proposal cannot dodge an approved veto. The recovery
+    ///         admin cannot propose again for `recoveryDelay`. Disabled while
+    ///         the guardian holds the pause.
     function vetoRecoveryRotation(
         uint256 proposalId,
         uint256 nonce,
         uint256 deadline,
         bytes[] calldata signatures
     ) external {
+        if (pausedByGuardian) revert VetoDisabledWhilePaused();
         QueueSlot memory slot = _recoveryQueue.slot;
-        if (slot.executableAt == 0) revert NothingQueued();
-        if (slot.id != proposalId) revert QueuedNonceMismatch();
+        if (!slot.queued) revert NothingQueued();
+        if (proposalId == 0 || proposalId > slot.id) {
+            revert QueuedNonceMismatch();
+        }
         uint256 consumedNonce = _authorizeControl(
             ACTION_CANCEL_RECOVERY,
             keccak256(abi.encode(proposalId)),
@@ -941,7 +1024,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             signatures
         );
         delete _recoveryQueue;
-        emit RecoveryRotationVetoed(proposalId, consumedNonce);
+        recoveryProposalBlockedUntil = block.timestamp + recoveryDelay;
+        emit RecoveryRotationVetoed(slot.id, consumedNonce);
     }
 
     // ------------------------------------------------------------------
@@ -967,7 +1051,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             q.dailyReleaseLimit,
             q.slot.id,
             q.slot.executableAt,
-            _queueState(q.slot)
+            _queueState(q.slot, false)
         );
     }
 
@@ -991,7 +1075,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             q.maxLockedAmount,
             q.slot.id,
             q.slot.executableAt,
-            _queueState(q.slot)
+            _queueState(q.slot, false)
         );
     }
 
@@ -1011,7 +1095,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             q.newGuardian,
             q.slot.id,
             q.slot.executableAt,
-            _queueState(q.slot)
+            _queueState(q.slot, true)
         );
     }
 
@@ -1031,7 +1115,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             q.newSigners,
             q.slot.id,
             q.slot.executableAt,
-            _queueState(q.slot)
+            _queueState(q.slot, false)
         );
     }
 
@@ -1053,18 +1137,41 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             q.newSigners,
             q.newGuardian,
             q.slot.executableAt,
-            _queueState(q.slot)
+            _queueState(q.slot, false)
         );
     }
 
-    /// @notice Earliest time the guardian may cancel a recovery proposal.
-    function guardianRecoveryCancelAvailableAt()
+    /// @notice Queued quorum resume.
+    function queuedResume()
         external
         view
-        returns (uint256)
+        returns (uint256 queuedNonce, uint256 executableAt, QueueState state)
     {
-        uint256 last = lastGuardianRecoveryCancelAt;
-        return last == 0 ? 0 : last + 2 * recoveryDelay;
+        QueueSlot memory q = _resumeQueue;
+        return (q.id, q.executableAt, _queueState(q, false));
+    }
+
+    /// @notice Earliest time the recovery admin may cancel a queued action of
+    ///         kind `action` (a control action constant) again.
+    function recoveryAdminCancelAvailableAt(
+        bytes32 action
+    ) public view returns (uint256) {
+        return _recoveryAdminCancelAvailableAt[action];
+    }
+
+    /// @notice True while the guardian holds the pause and a recovery is
+    ///         under way: a proposal is pending, or a veto happened less than
+    ///         `recoveryDelay + limitIncreaseDelay` ago. Signer rotations and
+    ///         guardian changes cannot execute meanwhile, so stolen signer
+    ///         keys cannot replace the guardian or void the recovery.
+    function recoveryProtected() public view returns (bool) {
+        if (!pausedByGuardian) return false;
+        QueueSlot memory slot = _recoveryQueue.slot;
+        if (
+            slot.queued &&
+            block.timestamp <= slot.executableAt + QUEUE_GRACE_PERIOD
+        ) return true;
+        return block.timestamp < recoveryProposalBlockedUntil + limitIncreaseDelay;
     }
 
     /// @notice Recovers an unrelated ERC-20 sent to the vault by mistake.
@@ -1114,25 +1221,46 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     }
 
     /// @dev The guardian and the recovery admin may cancel queued limit
-    ///      increases and signer rotations.
-    function _cancellerReason() internal view returns (CancelReason) {
+    ///      increases, signer rotations and resumes; the recovery admin at most
+    ///      once per kind every `2 * limitIncreaseDelay`.
+    function _cancellerReason(bytes32 action) internal returns (CancelReason) {
         if (msg.sender == guardian) return CancelReason.Guardian;
-        if (msg.sender == recoveryAdmin) return CancelReason.RecoveryAdmin;
+        if (msg.sender == recoveryAdmin) {
+            _useRecoveryAdminCancel(action);
+            return CancelReason.RecoveryAdmin;
+        }
         revert UnauthorizedCanceller();
     }
 
-    /// @dev A new guardian gets a full delay on every pending increase and
-    ///      rotation, and its own recovery-cancel allowance.
-    function _installGuardian(address newGuardian) internal {
-        guardian = newGuardian;
-        lastGuardianRecoveryCancelAt = 0;
-        _dropRelease(CancelReason.GuardianChanged);
-        _dropDeposit(CancelReason.GuardianChanged);
-        _dropRotation(CancelReason.GuardianChanged);
+    function _useRecoveryAdminCancel(bytes32 action) internal {
+        if (block.timestamp < _recoveryAdminCancelAvailableAt[action]) {
+            revert RecoveryAdminCancelLimitReached();
+        }
+        _recoveryAdminCancelAvailableAt[action] =
+            block.timestamp + 2 * limitIncreaseDelay;
     }
 
-    function _queueState(QueueSlot memory slot) internal view returns (QueueState) {
-        if (slot.executableAt == 0 || slot.signerSetVersion != signerSetVersion) {
+    /// @dev A new guardian gets a full delay on every pending increase and
+    ///      resume, and its own recovery-cancel allowance. A queued signer
+    ///      rotation is kept: separation is checked again when it executes.
+    function _installGuardian(address newGuardian) internal {
+        guardian = newGuardian;
+        guardianRecoveryCancelAvailableAt = 0;
+        _dropRelease(CancelReason.GuardianChanged);
+        _dropDeposit(CancelReason.GuardianChanged);
+        _dropResume(CancelReason.GuardianChanged);
+    }
+
+    /// @dev `anySignerSet`: the entry survives a signer rotation (guardian
+    ///      changes only).
+    function _queueState(
+        QueueSlot memory slot,
+        bool anySignerSet
+    ) internal view returns (QueueState) {
+        if (
+            !slot.queued ||
+            (!anySignerSet && slot.signerSetVersion != signerSetVersion)
+        ) {
             return QueueState.None;
         }
         if (block.timestamp < slot.executableAt) return QueueState.Waiting;
@@ -1143,12 +1271,16 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     }
 
     /// @dev A queued action runs only with the id that queued it, after its
-    ///      delay, within the grace period, and while the signer set that
-    ///      approved it is still the current one.
-    function _checkQueued(QueueSlot memory slot, uint256 expectedId) internal view {
-        if (slot.executableAt == 0) revert NothingQueued();
+    ///      delay, within the grace period, and, unless `anySignerSet`, while
+    ///      the signer set that approved it is still the current one.
+    function _checkQueued(
+        QueueSlot memory slot,
+        uint256 expectedId,
+        bool anySignerSet
+    ) internal view {
+        if (!slot.queued) revert NothingQueued();
         if (slot.id != expectedId) revert QueuedNonceMismatch();
-        if (slot.signerSetVersion != signerSetVersion) {
+        if (!anySignerSet && slot.signerSetVersion != signerSetVersion) {
             revert QueuedActionStale();
         }
         if (block.timestamp < slot.executableAt) revert QueueDelayNotElapsed();
@@ -1174,50 +1306,65 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     }
 
     function _dropRelease(CancelReason reason) internal {
-        if (_releaseQueue.slot.executableAt == 0) return;
+        if (!_releaseQueue.slot.queued) return;
         uint256 id = _releaseQueue.slot.id;
         delete _releaseQueue;
         _emitCancelled(ACTION_UPDATE_LIMITS, id, reason);
     }
 
     function _dropDeposit(CancelReason reason) internal {
-        if (_depositQueue.slot.executableAt == 0) return;
+        if (!_depositQueue.slot.queued) return;
         uint256 id = _depositQueue.slot.id;
         delete _depositQueue;
         _emitCancelled(ACTION_UPDATE_DEPOSIT_LIMITS, id, reason);
     }
 
     function _dropGuardianChange(CancelReason reason) internal {
-        if (_guardianQueue.slot.executableAt == 0) return;
+        if (!_guardianQueue.slot.queued) return;
         uint256 id = _guardianQueue.slot.id;
         delete _guardianQueue;
         _emitCancelled(ACTION_CHANGE_GUARDIAN, id, reason);
     }
 
     function _dropRotation(CancelReason reason) internal {
-        if (_rotationQueue.slot.executableAt == 0) return;
+        if (!_rotationQueue.slot.queued) return;
         uint256 id = _rotationQueue.slot.id;
         delete _rotationQueue;
         _emitCancelled(ACTION_ROTATE_SIGNERS, id, reason);
     }
 
+    function _newSlot(
+        uint256 id,
+        uint256 executableAt
+    ) internal view returns (QueueSlot memory) {
+        return QueueSlot(id, executableAt, signerSetVersion, true);
+    }
+
+    function _dropResume(CancelReason reason) internal {
+        if (!_resumeQueue.queued) return;
+        uint256 id = _resumeQueue.id;
+        delete _resumeQueue;
+        _emitCancelled(ACTION_RESUME, id, reason);
+    }
+
     function _dropRecovery(CancelReason reason) internal {
-        if (_recoveryQueue.slot.executableAt == 0) return;
+        if (!_recoveryQueue.slot.queued) return;
         uint256 id = _recoveryQueue.slot.id;
         delete _recoveryQueue;
         _emitCancelled(RECOVERY_ROTATION, id, reason);
     }
 
-    /// @dev Installs a new signer set and removes every queued action, since
-    ///      they were approved or proposed under the previous set.
+    /// @dev Installs a new signer set and removes the queued limit
+    ///      increases, rotation, resume and recovery proposal. A queued
+    ///      guardian change is kept (a recovery removes it separately).
     function _replaceSigners(address[3] memory newSigners) internal {
         _setSigners(newSigners);
         ++signerSetVersion;
         _dropRelease(CancelReason.SignerSetChanged);
         _dropDeposit(CancelReason.SignerSetChanged);
-        _dropGuardianChange(CancelReason.SignerSetChanged);
         _dropRotation(CancelReason.SignerSetChanged);
         _dropRecovery(CancelReason.SignerSetChanged);
+        _dropResume(CancelReason.SignerSetChanged);
     }
 
     function _queueSignerRotation(
@@ -1227,7 +1374,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         _dropRotation(CancelReason.Superseded);
         uint256 executableAt = block.timestamp + limitIncreaseDelay;
         _rotationQueue = QueuedSignerRotation({
-            slot: QueueSlot(consumedNonce, signerSetVersion, executableAt),
+            slot: _newSlot(consumedNonce, executableAt),
             newSigners: newSigners
         });
         emit SignerRotationQueued(
@@ -1270,7 +1417,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
 
         uint256 executableAt = block.timestamp + limitIncreaseDelay;
         _releaseQueue = QueuedReleaseLimits({
-            slot: QueueSlot(consumedNonce, signerSetVersion, executableAt),
+            slot: _newSlot(consumedNonce, executableAt),
             maxReleaseAmount: newMaxReleaseAmount,
             dailyReleaseLimit: newDailyReleaseLimit
         });
@@ -1325,7 +1472,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
 
         uint256 executableAt = block.timestamp + limitIncreaseDelay;
         _depositQueue = QueuedDepositLimits({
-            slot: QueueSlot(consumedNonce, signerSetVersion, executableAt),
+            slot: _newSlot(consumedNonce, executableAt),
             maxDepositAmount: newMaxDepositAmount,
             dailyDepositLimit: newDailyDepositLimit,
             maxLockedAmount: newMaxLockedAmount

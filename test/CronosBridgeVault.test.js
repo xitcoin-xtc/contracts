@@ -677,23 +677,99 @@ describe('CronosBridgeVault', function () {
   });
 
   describe('emergency and governance controls', function () {
-    it('allows only the guardian to pause and requires quorum to resume', async function () {
+    it('allows only the guardian to pause and queues a quorum resume behind the delay', async function () {
       await expect(vault.connect(outsider).pause())
         .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
 
       await expect(vault.connect(guardian).pause())
         .to.emit(vault, 'VaultPaused')
         .withArgs(guardian.address);
+      expect(await vault.pausedByGuardian()).to.equal(true);
+      await expect(vault.connect(guardian).pause())
+        .to.be.revertedWithCustomError(vault, 'EnforcedPause');
 
       const resume = await signControl({ action: await vault.ACTION_RESUME() });
+      const queuedAt = (await latestTimestamp()) + 1n;
       await expect(
         vault.resume(resume.nonce, resume.expiry, resume.signatures)
       )
+        .to.emit(vault, 'ResumeQueued')
+        .withArgs(0n, queuedAt + limitDelay);
+      expect(await vault.paused()).to.equal(true);
+      expect(await vault.governanceNonce()).to.equal(1n);
+      const queued = await vault.queuedResume();
+      expect(queued.queuedNonce).to.equal(0n);
+      expect(queued.state).to.equal(1n);
+
+      await ethers.provider.send('evm_mine', [Number(queuedAt + limitDelay - 2n)]);
+      await expect(vault.executeResume(0n))
+        .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
+      await ethers.provider.send('evm_setNextBlockTimestamp', [Number(queuedAt + limitDelay)]);
+      await expect(vault.connect(outsider).executeResume(0n))
         .to.emit(vault, 'VaultResumed')
         .withArgs(0n);
-
       expect(await vault.paused()).to.equal(false);
-      expect(await vault.governanceNonce()).to.equal(1n);
+      expect(await vault.pausedByGuardian()).to.equal(false);
+      await expect(vault.executeResume(0n))
+        .to.be.revertedWithCustomError(vault, 'ExpectedPause');
+    });
+
+    it('lets the guardian unpause at once and removes a queued resume', async function () {
+      await expect(vault.connect(outsider).unpause())
+        .to.be.revertedWithCustomError(vault, 'ExpectedPause');
+      await vault.connect(guardian).pause();
+      await expect(vault.connect(outsider).unpause())
+        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
+      const resume = await signControl({ action: await vault.ACTION_RESUME() });
+      await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+
+      await expect(vault.connect(guardian).unpause())
+        .to.emit(vault, 'VaultUnpaused')
+        .withArgs(guardian.address)
+        .and.to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_RESUME(), 0n, 1, ethers.ZeroAddress);
+      expect(await vault.paused()).to.equal(false);
+      expect(await vault.pausedByGuardian()).to.equal(false);
+
+      // A later pause cannot be lifted by the old approval.
+      await vault.connect(guardian).pause();
+      await increaseTime(limitDelay);
+      await expect(vault.executeResume(0n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+    });
+
+    it('lets the guardian and the recovery admin cancel a queued resume', async function () {
+      await vault.connect(guardian).pause();
+      const first = await signControl({ action: await vault.ACTION_RESUME() });
+      await vault.resume(first.nonce, first.expiry, first.signatures);
+      await expect(vault.connect(outsider).cancelResume())
+        .to.be.revertedWithCustomError(vault, 'UnauthorizedCanceller');
+      await expect(vault.connect(guardian).cancelResume())
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_RESUME(), 0n, 0, guardian.address);
+      await expect(vault.connect(guardian).cancelResume())
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+
+      const second = await signControl({ action: await vault.ACTION_RESUME() });
+      await vault.resume(second.nonce, second.expiry, second.signatures);
+      await expect(vault.connect(recoveryAdmin).cancelResume())
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_RESUME(), 1n, 3, recoveryAdmin.address);
+      await increaseTime(limitDelay);
+      await expect(vault.executeResume(1n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      expect(await vault.paused()).to.equal(true);
+    });
+
+    it('lets the guardian take over a pause set at deployment', async function () {
+      const pausedVault = await deployVault({ paused: true });
+      expect(await pausedVault.pausedByGuardian()).to.equal(false);
+      await expect(pausedVault.connect(guardian).pause())
+        .to.emit(pausedVault, 'VaultPaused')
+        .withArgs(guardian.address);
+      expect(await pausedVault.pausedByGuardian()).to.equal(true);
+      await pausedVault.connect(guardian).unpause();
+      expect(await pausedVault.paused()).to.equal(false);
     });
 
     it('rotates the signer set and invalidates old approvals', async function () {
@@ -805,7 +881,6 @@ describe('CronosBridgeVault', function () {
       await vault.connect(guardian).pause();
       const resume = await signControl({ action: await vault.ACTION_RESUME() });
       await vault.resume(resume.nonce, resume.expiry, resume.signatures);
-      await vault.connect(guardian).pause();
 
       await expect(
         vault.resume(resume.nonce, resume.expiry, resume.signatures)
@@ -853,10 +928,11 @@ describe('CronosBridgeVault', function () {
       );
     }
 
-    async function queueGuardian(newGuardian) {
+    async function queueGuardian(newGuardian, signers) {
       const control = await signControl({
         action: await vault.ACTION_CHANGE_GUARDIAN(),
-        payloadHash: guardianPayload(newGuardian)
+        payloadHash: guardianPayload(newGuardian),
+        signers
       });
       return vault.changeGuardian(
         newGuardian,
@@ -866,10 +942,11 @@ describe('CronosBridgeVault', function () {
       );
     }
 
-    async function queueRotation(newSigners) {
+    async function queueRotation(newSigners, signers) {
       const control = await signControl({
         action: await vault.ACTION_ROTATE_SIGNERS(),
-        payloadHash: signersPayload(newSigners)
+        payloadHash: signersPayload(newSigners),
+        signers
       });
       return vault.rotateSigners(
         newSigners,
@@ -1040,6 +1117,7 @@ describe('CronosBridgeVault', function () {
         .to.be.revertedWithCustomError(vault, 'EnforcedPause');
       const resume = await signControl({ action: await vault.ACTION_RESUME() });
       await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+      await vault.connect(guardian).unpause();
 
       await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
       await queueRotation([replacementOne.address, replacementTwo.address, replacementThree.address]);
@@ -1111,15 +1189,14 @@ describe('CronosBridgeVault', function () {
       expect(await vault.signerSetVersion()).to.equal(1n);
     });
 
-    it('drops queued increases and rotations when a new guardian takes office', async function () {
+    it('drops queued increases but keeps a rotation when a new guardian takes office', async function () {
       await queueRotation([replacementOne.address, replacementTwo.address, replacementThree.address]);
-      await queueGuardian(replacementTwo.address);
+      await queueGuardian(spareGuardian.address);
       await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
       await queueDepositLimits(maxDeposit, dailyDepositLimit, ethers.parseEther('5000'));
       await increaseTime(limitDelay);
       const transaction = vault.executeGuardianChange(1n);
       for (const [action, id] of [
-        [await vault.ACTION_ROTATE_SIGNERS(), 0n],
         [await vault.ACTION_UPDATE_LIMITS(), 2n],
         [await vault.ACTION_UPDATE_DEPOSIT_LIMITS(), 3n]
       ]) {
@@ -1127,11 +1204,34 @@ describe('CronosBridgeVault', function () {
           .to.emit(vault, 'QueuedActionCancelled')
           .withArgs(action, id, GUARDIAN_CHANGED, ethers.ZeroAddress);
       }
-      await expect(vault.executeSignerRotation(0n))
-        .to.be.revertedWithCustomError(vault, 'NothingQueued');
       await expect(vault.executeLimitIncrease(2n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
-      expect(await vault.guardian()).to.equal(replacementTwo.address);
+      expect(await vault.guardian()).to.equal(spareGuardian.address);
+      expect((await vault.queuedSignerRotation()).state).to.equal(READY);
+      await vault.executeSignerRotation(0n);
+      expect(await vault.signerSetVersion()).to.equal(2n);
+    });
+
+    it('keeps a queued guardian change and a rotation independent, checking separation at execution', async function () {
+      // Either order: executing one leaves the other executable.
+      const newSigners = [replacementOne.address, replacementTwo.address, replacementThree.address];
+      await queueRotation(newSigners);
+      await queueGuardian(spareGuardian.address);
+      await increaseTime(limitDelay);
+      await vault.executeSignerRotation(0n);
+      expect((await vault.queuedGuardianChange()).state).to.equal(READY);
+      await vault.executeGuardianChange(1n);
+      expect(await vault.guardian()).to.equal(spareGuardian.address);
+      expect(await vault.isSigner(replacementOne.address)).to.equal(true);
+
+      // A guardian change that the executed rotation made invalid reverts.
+      const nextSigners = [signerOne.address, signerTwo.address, outsider.address];
+      await queueGuardian(outsider.address, [replacementOne, replacementTwo]);
+      await queueRotation(nextSigners, [replacementOne, replacementTwo]);
+      await increaseTime(limitDelay);
+      await vault.executeSignerRotation(3n);
+      await expect(vault.executeGuardianChange(2n))
+        .to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
     });
 
     it('lets the recovery admin cancel queued increases, rotations and guardian changes, and nothing else', async function () {
@@ -1179,8 +1279,11 @@ describe('CronosBridgeVault', function () {
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
       expect(await vault.guardian()).to.equal(guardian.address);
 
+      // The stolen keys cannot lift the pause; the honest guardian does.
       const resume = await signControl({ action: await vault.ACTION_RESUME() });
       await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+      await vault.connect(guardian).cancelResume();
+      await vault.connect(guardian).unpause();
       await queueReleaseLimits(big, big);
       await vault.connect(guardian).cancelLimitIncrease();
       await increaseTime(limitDelay);
@@ -1206,8 +1309,7 @@ describe('CronosBridgeVault', function () {
         .withArgs(await vault.ACTION_UPDATE_LIMITS(), 1n, GUARDIAN_CHANGED, ethers.ZeroAddress);
       expect(await vault.guardian()).to.equal(outsider.address);
 
-      const resume = await signControl({ action: await vault.ACTION_RESUME() });
-      await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+      await vault.connect(outsider).unpause();
       await queueReleaseLimits(big, big);
       // The new increase waits a full delay, during which the recovery admin
       // cancels it.
@@ -1215,7 +1317,7 @@ describe('CronosBridgeVault', function () {
       await increaseTime(limitDelay / 2n);
       await vault.connect(recoveryAdmin).cancelLimitIncrease();
       await increaseTime(limitDelay);
-      await expect(vault.executeLimitIncrease(3n))
+      await expect(vault.executeLimitIncrease(2n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
       const signed = await signRelease({ sourceBurnId: ethers.id('drain'), amount: big });
       await expect(
@@ -1296,9 +1398,8 @@ describe('CronosBridgeVault', function () {
       await vault.connect(guardian).pause();
       await increaseTime(limitDelay);
       await vault.executeGuardianChange(0n);
-      // Even if the stolen keys resume the vault, nothing else is left to execute.
-      const resume = await signControl({ action: await vault.ACTION_RESUME() });
-      await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+      // Even once their guardian lifts the pause, nothing else is left to execute.
+      await vault.connect(outsider).unpause();
       await expect(vault.executeLimitIncrease(1n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
       await expect(vault.executeSignerRotation(2n))
@@ -1434,12 +1535,9 @@ describe('CronosBridgeVault', function () {
       expect(await vault.isSigner(signerOne.address)).to.equal(false);
       expect((await vault.queuedRecovery()).executableAt).to.equal(0n);
 
-      // The new quorum resumes the vault and can release; the old one cannot.
-      const resume = await signControl({
-        action: await vault.ACTION_RESUME(),
-        signers: [replacementOne, replacementTwo]
-      });
-      await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+      // The new guardian lifts the pause; the new quorum can release, the
+      // old one cannot.
+      await vault.connect(spareGuardian).unpause();
       const sourceBurnId = ethers.id('after-recovery');
       const amount = ethers.parseEther('1');
       const old = await signRelease({ sourceBurnId, amount, version: 2n });
@@ -1628,6 +1726,240 @@ describe('CronosBridgeVault', function () {
         expect(await vault.signerSetVersion()).to.equal(2n);
       });
     }
+
+    async function quorum(action, payloadHash, signers) {
+      return signControl({ action: await vault[action](), payloadHash, signers });
+    }
+
+    async function queueRotationNow(newSigners) {
+      const control = await quorum('ACTION_ROTATE_SIGNERS', signersPayload(newSigners));
+      await vault.rotateSigners(newSigners, control.nonce, control.expiry, control.signatures);
+      return control.nonce;
+    }
+
+    async function queueGuardianNow(newGuardian) {
+      const control = await quorum('ACTION_CHANGE_GUARDIAN', guardianPayload(newGuardian));
+      await vault.changeGuardian(newGuardian, control.nonce, control.expiry, control.signatures);
+      return control.nonce;
+    }
+
+    async function queueIncreaseNow(maximum, daily) {
+      const control = await quorum('ACTION_UPDATE_LIMITS', limitsPayload(maximum, daily));
+      await vault.updateLimits(maximum, daily, control.nonce, control.expiry, control.signatures);
+      return control.nonce;
+    }
+
+    async function queueResumeNow() {
+      const control = await quorum('ACTION_RESUME', ethers.ZeroHash);
+      await vault.resume(control.nonce, control.expiry, control.signatures);
+      return control.nonce;
+    }
+
+    async function signVeto(proposalId) {
+      return quorum('ACTION_CANCEL_RECOVERY', proposalPayload(proposalId));
+    }
+
+    it('disables the quorum veto while the guardian holds the pause', async function () {
+      await vault.connect(guardian).pause();
+      await propose();
+      const veto = await signVeto(1n);
+      await expect(vault.vetoRecoveryRotation(1n, veto.nonce, veto.expiry, veto.signatures))
+        .to.be.revertedWithCustomError(vault, 'VetoDisabledWhilePaused');
+      // The guardian alone decides to give the veto back by lifting the pause.
+      await vault.connect(guardian).unpause();
+      await expect(vault.vetoRecoveryRotation(1n, veto.nonce, veto.expiry, veto.signatures))
+        .to.emit(vault, 'RecoveryRotationVetoed')
+        .withArgs(1n, 0n);
+    });
+
+    it('a veto also cancels a later proposal and bars proposals for the recovery delay', async function () {
+      await propose();
+      const veto = await signVeto(1n);
+      // A new proposal does not dodge the approved veto.
+      await propose();
+      const vetoedAt = (await latestTimestamp()) + 1n;
+      await nextTimestamp(vetoedAt);
+      await expect(vault.vetoRecoveryRotation(1n, veto.nonce, veto.expiry, veto.signatures))
+        .to.emit(vault, 'RecoveryRotationVetoed')
+        .withArgs(2n, 0n);
+      expect((await vault.queuedRecovery()).state).to.equal(0n);
+      expect(await vault.recoveryProposalBlockedUntil()).to.equal(vetoedAt + recoveryDelay);
+      await expect(propose()).to.be.revertedWithCustomError(vault, 'RecoveryProposalBlocked');
+      await ethers.provider.send('evm_mine', [Number(vetoedAt + recoveryDelay - 2n)]);
+      await expect(propose()).to.be.revertedWithCustomError(vault, 'RecoveryProposalBlocked');
+      await nextTimestamp(vetoedAt + recoveryDelay);
+      await expect(propose()).to.emit(vault, 'RecoveryRotationProposed');
+      const tooLate = await signVeto(4n);
+      await expect(vault.vetoRecoveryRotation(4n, tooLate.nonce, tooLate.expiry, tooLate.signatures))
+        .to.be.revertedWithCustomError(vault, 'QueuedNonceMismatch');
+    });
+
+    it('limits the recovery admin to one cancel per kind every two limit delays', async function () {
+      const admin = vault.connect(recoveryAdmin);
+      const limitsAction = await vault.ACTION_UPDATE_LIMITS();
+      const big = ethers.parseEther('120');
+      expect(await vault.recoveryAdminCancelAvailableAt(limitsAction)).to.equal(0n);
+      await queueIncreaseNow(big, big);
+      const cancelledAt = (await latestTimestamp()) + 1n;
+      await nextTimestamp(cancelledAt);
+      await admin.cancelLimitIncrease();
+      expect(await vault.recoveryAdminCancelAvailableAt(limitsAction))
+        .to.equal(cancelledAt + 2n * limitDelay);
+
+      const again = await queueIncreaseNow(big, big);
+      await expect(admin.cancelLimitIncrease())
+        .to.be.revertedWithCustomError(vault, 'RecoveryAdminCancelLimitReached');
+      // Other kinds keep their own allowance; the guardian is not limited.
+      await queueRotationNow(recoverySigners());
+      await admin.cancelSignerRotation();
+      await queueGuardianNow(spareGuardian.address);
+      await admin.cancelGuardianChange();
+      await queueGuardianNow(spareGuardian.address);
+      await expect(admin.cancelGuardianChange())
+        .to.be.revertedWithCustomError(vault, 'RecoveryAdminCancelLimitReached');
+      await vault.connect(guardian).cancelLimitIncrease();
+      await expect(vault.executeLimitIncrease(again))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+
+      await ethers.provider.send('evm_mine', [Number(cancelledAt + 2n * limitDelay - 2n)]);
+      await queueIncreaseNow(big, big);
+      await nextTimestamp(cancelledAt + 2n * limitDelay);
+      await expect(admin.cancelLimitIncrease())
+        .to.emit(vault, 'QueuedActionCancelled');
+    });
+
+    it('while the guardian holds the pause, a stolen quorum cannot replace it or rotate the signers before the recovery', async function () {
+      await vault.connect(guardian).pause();
+      await propose();
+      const change = await queueGuardianNow(outsider.address);
+      const rotation = await queueRotationNow([user.address, signerTwo.address, signerThree.address]);
+      await increaseTime(limitDelay);
+      expect(await vault.recoveryProtected()).to.equal(true);
+      await expect(vault.executeGuardianChange(change))
+        .to.be.revertedWithCustomError(vault, 'RecoveryInProgress');
+      await expect(vault.executeSignerRotation(rotation))
+        .to.be.revertedWithCustomError(vault, 'RecoveryInProgress');
+
+      await increaseTime(recoveryDelay - limitDelay);
+      await vault.executeRecoveryRotation(1n);
+      expect(await vault.guardian()).to.equal(spareGuardian.address);
+      expect(await vault.isSigner(replacementOne.address)).to.equal(true);
+      expect(await vault.recoveryProtected()).to.equal(false);
+      await expect(vault.executeGuardianChange(change))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      await vault.connect(spareGuardian).unpause();
+      expect(await vault.paused()).to.equal(false);
+    });
+
+    it('after a veto, the guardian pause keeps the quorum from replacing the guardian until the recovery admin can propose again', async function () {
+      await propose();
+      const veto = await signVeto(1n);
+      await vault.vetoRecoveryRotation(1n, veto.nonce, veto.expiry, veto.signatures);
+      await vault.connect(guardian).pause();
+      const change = await queueGuardianNow(outsider.address);
+      await increaseTime(limitDelay);
+      await expect(vault.executeGuardianChange(change))
+        .to.be.revertedWithCustomError(vault, 'RecoveryInProgress');
+      await increaseTime(recoveryDelay - limitDelay);
+      await propose();
+      await increaseTime(recoveryDelay);
+      await vault.executeRecoveryRotation(2n);
+      expect(await vault.guardian()).to.equal(spareGuardian.address);
+    });
+
+    it('a hostile guardian cannot freeze the vault: the quorum replaces it while paused', async function () {
+      await vault.connect(guardian).pause();
+      const resume = await queueResumeNow();
+      await vault.connect(guardian).cancelResume();
+      const change = await queueGuardianNow(spareGuardian.address);
+      await increaseTime(limitDelay);
+      await expect(vault.executeResume(resume))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      expect(await vault.recoveryProtected()).to.equal(false);
+      await vault.executeGuardianChange(change);
+      expect(await vault.guardian()).to.equal(spareGuardian.address);
+      await vault.connect(spareGuardian).unpause();
+      expect(await vault.paused()).to.equal(false);
+    });
+
+    describe('regressions from the final review', function () {
+      it('two stolen keys cannot lift the guardian pause, veto the recovery or drain the vault', async function () {
+        const vaultAddress = await vault.getAddress();
+        const balance = await token.balanceOf(vaultAddress);
+        await vault.connect(guardian).pause();
+        await propose();
+        for (let day = 0n; day < 5n; day++) {
+          const veto = await signVeto(1n);
+          await expect(vault.vetoRecoveryRotation(1n, veto.nonce, veto.expiry, veto.signatures))
+            .to.be.revertedWithCustomError(vault, 'VetoDisabledWhilePaused');
+          const resume = await queueResumeNow();
+          await expect(vault.executeResume(resume))
+            .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
+          await expect(releaseSigned(ethers.id(`drain-${day}`), ethers.parseEther('100')))
+            .to.be.revertedWithCustomError(vault, 'EnforcedPause');
+          await vault.connect(guardian).cancelResume();
+          await increaseTime(86400n);
+        }
+        expect(await token.balanceOf(vaultAddress)).to.equal(balance);
+        await increaseTime(recoveryDelay);
+        await vault.executeRecoveryRotation(1n);
+        expect(await vault.isSigner(signerOne.address)).to.equal(false);
+        expect(await token.balanceOf(vaultAddress)).to.equal(balance);
+      });
+
+      it('a compromised recovery admin cannot cancel every action or dodge the veto', async function () {
+        const admin = vault.connect(recoveryAdmin);
+        const big = ethers.parseEther('120');
+        await queueRotationNow(recoverySigners());
+        await admin.cancelSignerRotation();
+        await queueGuardianNow(spareGuardian.address);
+        await admin.cancelGuardianChange();
+        await queueIncreaseNow(big, big);
+        await admin.cancelLimitIncrease();
+
+        const hostile = [outsider.address, user.address, deployer.address];
+        await propose(hostile, recipient.address);
+        const veto = await signVeto(1n);
+        await propose(hostile, recipient.address);
+        await vault.vetoRecoveryRotation(1n, veto.nonce, veto.expiry, veto.signatures);
+        await expect(propose(hostile, recipient.address))
+          .to.be.revertedWithCustomError(vault, 'RecoveryProposalBlocked');
+
+        await increaseTime(limitDelay);
+        const rotation = await queueRotationNow(recoverySigners());
+        const change = await queueGuardianNow(spareGuardian.address);
+        const increase = await queueIncreaseNow(big, big);
+        for (const cancel of ['cancelSignerRotation', 'cancelGuardianChange', 'cancelLimitIncrease']) {
+          await expect(admin[cancel]())
+            .to.be.revertedWithCustomError(vault, 'RecoveryAdminCancelLimitReached');
+        }
+        await increaseTime(limitDelay);
+        await vault.executeLimitIncrease(increase);
+        await vault.executeSignerRotation(rotation);
+        await vault.executeGuardianChange(change);
+        expect(await vault.signerSetVersion()).to.equal(2n);
+        expect(await vault.guardian()).to.equal(spareGuardian.address);
+        expect(await vault.maxReleaseAmount()).to.equal(big);
+      });
+
+      for (const first of ['rotation', 'guardian change']) {
+        it(`executing a ready ${first} keeps the other queued`, async function () {
+          const rotation = await queueRotationNow(recoverySigners());
+          const change = await queueGuardianNow(spareGuardian.address);
+          await increaseTime(limitDelay);
+          if (first === 'rotation') {
+            await vault.connect(guardian).executeSignerRotation(rotation);
+            await vault.executeGuardianChange(change);
+          } else {
+            await vault.executeGuardianChange(change);
+            await vault.executeSignerRotation(rotation);
+          }
+          expect(await vault.signerSetVersion()).to.equal(2n);
+          expect(await vault.isSigner(replacementOne.address)).to.equal(true);
+          expect(await vault.guardian()).to.equal(spareGuardian.address);
+        });
+      }
+    });
 
     it('expires a proposal after the grace period', async function () {
       await propose();
@@ -2062,7 +2394,7 @@ describe('CronosBridgeVault', function () {
 
     // Acceptance 12
     describe('guardian powers', function () {
-      it('the guardian alone cannot resume a paused vault', async function () {
+      it('the guardian cannot approve a quorum resume with its own key', async function () {
         await vault.connect(guardian).pause();
         const action = await vault.ACTION_RESUME();
 
@@ -2189,7 +2521,11 @@ describe('CronosBridgeVault', function () {
 
         const sourceBurnId = ethers.id('paused-release');
         const amount = ethers.parseEther('10');
-        const signed = await signRelease({ sourceBurnId, amount });
+        const signed = await signRelease({
+          sourceBurnId,
+          amount,
+          expires: (await latestTimestamp()) + limitDelay + 3600n
+        });
 
         await vault.connect(guardian).pause();
         const before = await releaseState(sourceBurnId);
@@ -2209,9 +2545,11 @@ describe('CronosBridgeVault', function () {
         expect(await releaseState(sourceBurnId)).to.deep.equal(before);
         expect(before.processed).to.equal(false);
 
-        // The same approval is still usable once quorum resumes the vault.
+        // The same approval is still usable once the vault is resumed.
         const resume = await signControl({ action: await vault.ACTION_RESUME() });
         await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+        await increaseTime(limitDelay);
+        await vault.executeResume(resume.nonce);
         await vault.release(
           sourceBurnId,
           recipient.address,
@@ -2332,6 +2670,7 @@ describe('CronosBridgeVault', function () {
         await vault.connect(guardian).pause();
         const resume = await signControl({ action: await vault.ACTION_RESUME() });
         await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+        await vault.connect(guardian).unpause();
         expect(await vault.governanceNonce()).to.equal(1n);
 
         const skipOne = await signControl({ action, payloadHash, nonce: 2n });

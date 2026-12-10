@@ -405,12 +405,14 @@ contract VaultSecurityHandler is BridgeTestBase {
         bool asGuardian = actorSeed % 4 == 0;
         address caller = asGuardian ? guardianNow : actor(actorSeed >> 2);
         bool pausedBefore = vault.paused();
+        bool heldBefore = vault.pausedByGuardian();
         (bool ok, ) = _tryAs(caller, address(vault), abi.encodeCall(vault.pause, ()));
         if (ok) {
             if (!asGuardian) _fail(VaultProperty.PAUSE, "non-guardian paused the vault");
-            if (pausedBefore) _fail(VaultProperty.SPEC, "pause accepted while already paused");
+            if (heldBefore) _fail(VaultProperty.SPEC, "pause accepted while already held");
+            if (!vault.pausedByGuardian()) _fail(VaultProperty.PAUSE, "guardian pause not recorded");
             ghostPaused = true;
-        } else if (asGuardian && !pausedBefore) {
+        } else if (asGuardian && !heldBefore) {
             _fail(VaultProperty.SPEC, "guardian pause rejected");
         }
         if (!ok && vault.paused() != pausedBefore) _fail(VaultProperty.ATOMIC, "failed pause changed state");
@@ -431,8 +433,8 @@ contract VaultSecurityHandler is BridgeTestBase {
         uint256 relayerSeed
     ) external {
         _sync();
-        // A paused vault is resumed in half of the control calls, so that the
-        // campaign does not stay paused.
+        // A paused vault gets a queued resume in half of the control calls;
+        // `executeQueued` and `guardianCancel` lift the pause later.
         uint256 action = vault.paused() && actionSeed % 2 == 0 ? 0 : (actionSeed >> 1) % 7;
         _control(action, seedA, seedB, signerSeed, relayerSeed);
     }
@@ -530,7 +532,7 @@ contract VaultSecurityHandler is BridgeTestBase {
         _remember(callData);
 
         if (action == 0) {
-            ghostPaused = false;
+            if (!vault.paused()) _fail(VaultProperty.PAUSE, "quorum resumed without delay");
         } else if (action == 1) {
             if (vault.signerSetVersion() != before.signerSetVersion) {
                 _fail(VaultProperty.SPEC, "signers rotated without delay");
@@ -752,7 +754,7 @@ contract VaultSecurityHandler is BridgeTestBase {
     /// over, and (for limits) the vault not paused.
     function executeQueued(uint256 kindSeed, uint256 relayerSeed) external {
         _sync();
-        uint256 kind = kindSeed % 4;
+        uint256 kind = kindSeed % 5;
         uint256 nonce;
         bytes memory callData;
         CronosBridgeVault.QueueState state;
@@ -770,14 +772,24 @@ contract VaultSecurityHandler is BridgeTestBase {
             callData = abi.encodeCall(vault.executeDepositLimitIncrease, (nonce));
         } else if (kind == 2) {
             (queuedGuardian, nonce, , state) = vault.queuedGuardianChange();
+            valuesAllowed = !_isSigner(queuedGuardian) && !vault.recoveryProtected();
             callData = abi.encodeCall(vault.executeGuardianChange, (nonce));
-        } else {
-            (, nonce, , state) = vault.queuedSignerRotation();
+        } else if (kind == 3) {
+            address[3] memory queuedSigners;
+            (queuedSigners, nonce, , state) = vault.queuedSignerRotation();
+            valuesAllowed = queuedSigners[0] != guardianNow &&
+                queuedSigners[1] != guardianNow &&
+                queuedSigners[2] != guardianNow &&
+                !vault.recoveryProtected();
             callData = abi.encodeCall(vault.executeSignerRotation, (nonce));
+        } else {
+            (nonce, , state) = vault.queuedResume();
+            valuesAllowed = vault.paused();
+            callData = abi.encodeCall(vault.executeResume, (nonce));
         }
         bool expected = state == CronosBridgeVault.QueueState.Ready &&
             valuesAllowed &&
-            (kind >= 2 || !vault.paused());
+            (kind == 2 || kind == 3 || kind == 4 || !vault.paused());
         VaultState memory before = _state(vault);
         (bool ok, ) = _tryAs(actor(relayerSeed), address(vault), callData);
         if (ok != expected) _fail(VaultProperty.SPEC, "queued execution differs from the rules");
@@ -790,6 +802,9 @@ contract VaultSecurityHandler is BridgeTestBase {
         }
         if (kind == 2) {
             guardianNow = queuedGuardian;
+        } else if (kind == 4) {
+            if (vault.paused() || vault.pausedByGuardian()) _fail(VaultProperty.PAUSE, "resume did not lift the pause");
+            ghostPaused = false;
         } else if (kind == 3) {
             address[3] memory configured = vault.signers();
             for (uint256 i; i < 3; ++i) {
@@ -804,16 +819,31 @@ contract VaultSecurityHandler is BridgeTestBase {
         }
     }
 
-    /// The guardian cancels a queued limit increase or signer rotation.
+    /// The guardian cancels a queued limit increase, signer rotation or
+    /// resume, or lifts its pause.
     function guardianCancel(uint256 kindSeed) external {
         _sync();
-        uint256 kind = kindSeed % 3;
+        uint256 kind = kindSeed % 5;
+        if (kind == 4) {
+            bool pausedBefore = vault.paused();
+            (bool lifted, ) = _tryAs(guardianNow, address(vault), abi.encodeCall(vault.unpause, ()));
+            if (lifted != pausedBefore) _fail(VaultProperty.SPEC, "guardian unpause differs from the rules");
+            if (lifted) ghostPaused = false;
+            return;
+        }
         bytes memory callData = kind == 0
             ? abi.encodeCall(vault.cancelLimitIncrease, ())
             : kind == 1
                 ? abi.encodeCall(vault.cancelDepositLimitIncrease, ())
-                : abi.encodeCall(vault.cancelSignerRotation, ());
+                : kind == 2
+                    ? abi.encodeCall(vault.cancelSignerRotation, ())
+                    : abi.encodeCall(vault.cancelResume, ());
         _tryAs(guardianNow, address(vault), callData);
+    }
+
+    function _isSigner(address account) internal view returns (bool) {
+        address[3] memory configured = vault.signers();
+        return account == configured[0] || account == configured[1] || account == configured[2];
     }
 
     function _requireNoImmediateIncrease(VaultState memory before) internal {
@@ -1238,7 +1268,7 @@ contract VaultSecurityInvariantTest is BridgeTestBase {
     }
 
     /// While paused, no XTC enters or leaves through deposit or release; only
-    /// the guardian can pause; only a quorum can resume.
+    /// the guardian can pause; only the guardian or a delayed quorum resume lifts it.
     function _pausedMeansNoMovement() internal view {
         _noViolation(VaultProperty.PAUSE);
         require(vault.paused() == handler.ghostPaused(), "pause: state differs from the model");
