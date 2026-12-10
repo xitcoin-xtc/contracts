@@ -31,6 +31,20 @@ function amount(value, label) {
   return result;
 }
 
+const MAX_DELAY_SECONDS = 365n * 24n * 3600n;
+
+function delay(value, label) {
+  const text = String(value ?? '').trim();
+  if (!/^[1-9][0-9]*$/.test(text)) {
+    throw new Error(`${label} must be a positive whole number of seconds`);
+  }
+  const result = BigInt(text);
+  if (result > MAX_DELAY_SECONDS) {
+    throw new Error(`${label} must not exceed 365 days`);
+  }
+  return result;
+}
+
 export function validateCronosTestnetPlan(input) {
   if (!input || typeof input !== 'object') {
     throw new Error('Cronos testnet deployment plan is required');
@@ -65,6 +79,7 @@ export function validateCronosTestnetPlan(input) {
   if (maxDepositAmount > maxLockedAmount) {
     throw new Error('maximum deposit amount must not exceed the maximum locked amount');
   }
+  const limitIncreaseDelay = delay(input.limitIncreaseDelay, 'limit increase delay');
   return Object.freeze({
     chainId,
     routeLabel: TESTNET_ROUTE_LABEL,
@@ -77,6 +92,7 @@ export function validateCronosTestnetPlan(input) {
     dailyReleaseLimit,
     maxDepositAmount,
     dailyDepositLimit,
-    maxLockedAmount
+    maxLockedAmount,
+    limitIncreaseDelay
   });
 }

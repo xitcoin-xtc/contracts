@@ -37,7 +37,8 @@ const plan = validateCronosTestnetPlan({
   dailyReleaseLimit: process.env.BRIDGE_TESTNET_DAILY_LIMIT || '500',
   maxDepositAmount: process.env.BRIDGE_TESTNET_MAX_DEPOSIT || '100',
   dailyDepositLimit: process.env.BRIDGE_TESTNET_DAILY_DEPOSIT_LIMIT || '500',
-  maxLockedAmount: process.env.BRIDGE_TESTNET_MAX_LOCKED || '10000'
+  maxLockedAmount: process.env.BRIDGE_TESTNET_MAX_LOCKED || '10000',
+  limitIncreaseDelay: process.env.BRIDGE_TESTNET_LIMIT_INCREASE_DELAY || '3600'
 });
 
 const balance = await ethers.provider.getBalance(deployer.address);
@@ -60,7 +61,8 @@ const vault = await Vault.deploy(
   plan.maxDepositAmount,
   plan.dailyDepositLimit,
   plan.maxLockedAmount,
-  true
+  true,
+  plan.limitIncreaseDelay
 );
 await vault.waitForDeployment();
 const vaultDeployment = vault.deploymentTransaction();
@@ -97,6 +99,7 @@ const deployed = Object.freeze({
       max_deposit_amount: plan.maxDepositAmount.toString(),
       daily_deposit_limit: plan.dailyDepositLimit.toString(),
       max_locked_amount: plan.maxLockedAmount.toString(),
+      limit_increase_delay_seconds: plan.limitIncreaseDelay.toString(),
       paused_at_deployment: true
     }
   }

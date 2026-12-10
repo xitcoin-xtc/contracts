@@ -533,10 +533,13 @@ contract VaultSecurityHandler is BridgeTestBase {
             _keys = newKeys;
             ++ghostRotations;
             ++successfulRotations;
-        } else if (action == 2) {
+        } else if (action == 2 || action == 3) {
             _noteLoweredReleaseLimit();
+            _requireNoImmediateIncrease(before);
         } else if (action == 4) {
-            guardianNow = newGuardian;
+            if (vault.guardian() != before.guardian) {
+                _fail(VaultProperty.SPEC, "guardian changed without delay");
+            }
         } else if (action == 5) {
             uint256 moved = foreignBefore - foreign.balanceOf(address(vault));
             ghostForeignRescued += moved;
@@ -729,8 +732,74 @@ contract VaultSecurityHandler is BridgeTestBase {
         }
         ++ghostControlCount;
         _remember(p.callData);
-        if (p.isGuardianChange) guardianNow = address(uint160(p.a));
+        if (p.isGuardianChange) {
+            if (vault.guardian() != before.guardian) {
+                _fail(VaultProperty.SPEC, "guardian changed without delay");
+            }
+        } else {
+            _noteLoweredReleaseLimit();
+            _requireNoImmediateIncrease(before);
+        }
+    }
+
+    /// Executes whichever queued action the seed selects, with the nonce that
+    /// queued it. Success must match the queue rules exactly: something
+    /// queued, by the current signer set, delay elapsed, grace period not
+    /// over, and (for limits) the vault not paused.
+    function executeQueued(uint256 kindSeed, uint256 relayerSeed) external {
+        _sync();
+        uint256 kind = kindSeed % 3;
+        uint256 nonce;
+        uint64 version;
+        uint256 executableAt;
+        bytes memory callData;
+        address queuedGuardian;
+        if (kind == 0) {
+            (, , nonce, version, executableAt) = vault.queuedReleaseLimits();
+            callData = abi.encodeCall(vault.executeLimitIncrease, (nonce));
+        } else if (kind == 1) {
+            (, , , nonce, version, executableAt) = vault.queuedDepositLimits();
+            callData = abi.encodeCall(vault.executeDepositLimitIncrease, (nonce));
+        } else {
+            (queuedGuardian, version, nonce, executableAt) = vault.queuedGuardianChange();
+            callData = abi.encodeCall(vault.executeGuardianChange, (nonce));
+        }
+        bool expected = executableAt != 0 &&
+            version == vault.signerSetVersion() &&
+            currentTime >= executableAt &&
+            currentTime <= executableAt + vault.QUEUE_GRACE_PERIOD() &&
+            (kind == 2 || !vault.paused());
+        VaultState memory before = _state(vault);
+        (bool ok, ) = _tryAs(actor(relayerSeed), address(vault), callData);
+        if (ok != expected) _fail(VaultProperty.SPEC, "queued execution differs from the rules");
+        if (!ok) {
+            _requireUnchanged(vault, before, "failed queued execution changed state");
+            return;
+        }
+        if (vault.governanceNonce() != before.governanceNonce) {
+            _fail(VaultProperty.SPEC, "queued execution consumed a nonce");
+        }
+        if (kind == 2) guardianNow = queuedGuardian;
         else _noteLoweredReleaseLimit();
+    }
+
+    /// The guardian cancels a queued limit increase.
+    function guardianCancel(uint256 kindSeed) external {
+        _sync();
+        bytes memory callData = kindSeed % 2 == 0
+            ? abi.encodeCall(vault.cancelLimitIncrease, ())
+            : abi.encodeCall(vault.cancelDepositLimitIncrease, ());
+        _tryAs(guardianNow, address(vault), callData);
+    }
+
+    function _requireNoImmediateIncrease(VaultState memory before) internal {
+        if (
+            vault.maxReleaseAmount() > before.maxRelease ||
+            vault.dailyReleaseLimit() > before.dailyRelease ||
+            vault.maxDepositAmount() > before.maxDeposit ||
+            vault.dailyDepositLimit() > before.dailyDeposit ||
+            vault.maxLockedAmount() > before.maxLocked
+        ) _fail(VaultProperty.LIMITS, "limit raised without delay");
     }
 
     // ------------------------------------------------------------------
@@ -997,13 +1066,15 @@ contract VaultSecurityInvariantTest is BridgeTestBase {
         address[3] memory signers = [vm.addr(1), vm.addr(2), vm.addr(3)];
         vault = new CronosBridgeVault(
             token, keccak256("synthetic-route"), signers, GUARDIAN,
-            1_000, 5_000, 1_000, 5_000, 100_000, false
+            1_000, 5_000, 1_000, 5_000, 100_000, false,
+            1 hours
         );
         // Same chain, same asset, same route and same initial signers: only the
         // EIP-712 verifying contract differs.
         otherVault = new CronosBridgeVault(
             token, keccak256("synthetic-route"), signers, GUARDIAN,
-            1_000, 5_000, 1_000, 5_000, 100_000, false
+            1_000, 5_000, 1_000, 5_000, 100_000, false,
+            1 hours
         );
         token.mint(address(vault), INITIAL_BALANCE);
         token.mint(address(otherVault), OTHER_VAULT_BALANCE);
@@ -1016,7 +1087,7 @@ contract VaultSecurityInvariantTest is BridgeTestBase {
     }
 
     function targetSelectors() public view returns (VaultFuzzSelector[] memory selectors) {
-        bytes4[] memory actions = new bytes4[](14);
+        bytes4[] memory actions = new bytes4[](16);
         actions[0] = VaultSecurityHandler.deposit.selector;
         actions[1] = VaultSecurityHandler.donate.selector;
         actions[2] = VaultSecurityHandler.donateForeign.selector;
@@ -1031,6 +1102,8 @@ contract VaultSecurityInvariantTest is BridgeTestBase {
         actions[11] = VaultSecurityHandler.presignControl.selector;
         actions[12] = VaultSecurityHandler.submitPresigned.selector;
         actions[13] = VaultSecurityHandler.rotate.selector;
+        actions[14] = VaultSecurityHandler.executeQueued.selector;
+        actions[15] = VaultSecurityHandler.guardianCancel.selector;
         selectors = new VaultFuzzSelector[](1);
         selectors[0] = VaultFuzzSelector(address(handler), actions);
     }

@@ -25,6 +25,7 @@ describe('Cronos testnet deployment controls', function () {
       maxDepositAmount: '100',
       dailyDepositLimit: '500',
       maxLockedAmount: '10000',
+      limitIncreaseDelay: '3600',
       ...overrides
     };
   }
@@ -37,6 +38,16 @@ describe('Cronos testnet deployment controls', function () {
     expect(plan.maxDepositAmount).to.equal(ethers.parseEther('100'));
     expect(plan.dailyDepositLimit).to.equal(ethers.parseEther('500'));
     expect(plan.maxLockedAmount).to.equal(ethers.parseEther('10000'));
+    expect(plan.limitIncreaseDelay).to.equal(3600n);
+  });
+
+  it('requires a positive delay of at most 365 days', function () {
+    for (const value of [undefined, '0', '-1', '1.5']) {
+      expect(() => validateCronosTestnetPlan(input({ limitIncreaseDelay: value })))
+        .to.throw('limit increase delay must be a positive whole number');
+    }
+    expect(() => validateCronosTestnetPlan(input({ limitIncreaseDelay: '31536001' })))
+      .to.throw('must not exceed 365 days');
   });
 
   it('rejects Cronos mainnet and noncanonical networks', function () {
@@ -89,7 +100,8 @@ describe('Cronos testnet deployment controls', function () {
       ethers.parseEther('10'),
       ethers.parseEther('50'),
       ethers.parseEther('500'),
-      true
+      true,
+      3600n
     );
     expect(await token.symbol()).to.equal('tXTC');
     expect(await token.totalSupply()).to.equal(ethers.parseEther('1000'));

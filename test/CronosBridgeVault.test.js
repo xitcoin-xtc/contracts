@@ -12,6 +12,7 @@ describe('CronosBridgeVault', function () {
   const dailyDepositLimit = ethers.parseEther('120');
   const maxLocked = ethers.parseEther('700');
   const deadAddress = '0x000000000000000000000000000000000000dEaD';
+  const limitDelay = 86400n;
 
   let deployer;
   let user;
@@ -142,7 +143,8 @@ describe('CronosBridgeVault', function () {
       config.maxDeposit,
       config.dailyDepositLimit,
       config.maxLocked,
-      config.paused
+      config.paused,
+      limitDelay
     );
   }
 
@@ -153,6 +155,26 @@ describe('CronosBridgeVault', function () {
         [maximum, daily, locked]
       )
     );
+  }
+
+  function limitsPayload(maximum, daily) {
+    return ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(
+        ['uint256', 'uint256'],
+        [maximum, daily]
+      )
+    );
+  }
+
+  function guardianPayload(newGuardian) {
+    return ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(['address'], [newGuardian])
+    );
+  }
+
+  async function increaseTime(seconds) {
+    await ethers.provider.send('evm_increaseTime', [Number(seconds)]);
+    await ethers.provider.send('evm_mine', []);
   }
 
   async function nextTimestamp(timestamp) {
@@ -209,7 +231,8 @@ describe('CronosBridgeVault', function () {
       maxDeposit,
       dailyDepositLimit,
       maxLocked,
-      false
+      false,
+      limitDelay
     );
 
     await token.mint(user.address, ethers.parseEther('1000'));
@@ -275,7 +298,8 @@ describe('CronosBridgeVault', function () {
           maxDeposit,
           dailyDepositLimit,
           maxLocked,
-          false
+          false,
+          limitDelay
         )
       ).to.be.revertedWithCustomError(vault, 'InvalidSignerSet');
     });
@@ -293,7 +317,8 @@ describe('CronosBridgeVault', function () {
           maxDeposit,
           dailyDepositLimit,
           maxLocked,
-          false
+          false,
+          limitDelay
         )
       ).to.be.revertedWithCustomError(vault, 'InvalidAmount');
     });
@@ -376,7 +401,8 @@ describe('CronosBridgeVault', function () {
           maxDeposit,
           dailyDepositLimit,
           maxLocked,
-          false
+          false,
+          limitDelay
         )
       ).to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
     });
@@ -599,7 +625,8 @@ describe('CronosBridgeVault', function () {
         maxDeposit,
         dailyDepositLimit,
         maxLocked,
-        false
+        false,
+        limitDelay
       );
       await token.mint(await secondVault.getAddress(), ethers.parseEther('20'));
 
@@ -717,13 +744,23 @@ describe('CronosBridgeVault', function () {
         payloadHash
       });
 
-      await vault.updateLimits(
-        newMaximum,
-        newDaily,
-        control.nonce,
-        control.expiry,
-        control.signatures
-      );
+      await expect(
+        vault.updateLimits(
+          newMaximum,
+          newDaily,
+          control.nonce,
+          control.expiry,
+          control.signatures
+        )
+      ).to.emit(vault, 'LimitIncreaseQueued');
+
+      // An increase waits for the delay.
+      expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
+      expect(await vault.dailyReleaseLimit()).to.equal(dailyLimit);
+      await increaseTime(limitDelay);
+      await expect(vault.connect(outsider).executeLimitIncrease(0n))
+        .to.emit(vault, 'LimitsUpdated')
+        .withArgs(newMaximum, newDaily, 0n);
 
       expect(await vault.maxReleaseAmount()).to.equal(newMaximum);
       expect(await vault.dailyReleaseLimit()).to.equal(newDaily);
@@ -738,6 +775,238 @@ describe('CronosBridgeVault', function () {
       await expect(
         vault.resume(resume.nonce, resume.expiry, resume.signatures)
       ).to.be.revertedWithCustomError(vault, 'InvalidNonce');
+    });
+  });
+
+  describe('delayed limit increases and guardian changes', function () {
+    async function queueReleaseLimits(maximum, daily, signers) {
+      const control = await signControl({
+        action: await vault.ACTION_UPDATE_LIMITS(),
+        payloadHash: limitsPayload(maximum, daily),
+        ...(signers ? { signers } : {})
+      });
+      return vault.updateLimits(
+        maximum,
+        daily,
+        control.nonce,
+        control.expiry,
+        control.signatures
+      );
+    }
+
+    async function queueGuardian(newGuardian) {
+      const control = await signControl({
+        action: await vault.ACTION_CHANGE_GUARDIAN(),
+        payloadHash: guardianPayload(newGuardian)
+      });
+      return vault.changeGuardian(
+        newGuardian,
+        control.nonce,
+        control.expiry,
+        control.signatures
+      );
+    }
+
+    it('rejects a zero or excessive delay at deployment', async function () {
+      const Vault = await ethers.getContractFactory('CronosBridgeVault');
+      for (const delay of [0n, 365n * 86400n + 1n]) {
+        await expect(
+          Vault.deploy(
+            await token.getAddress(),
+            routeId,
+            [signerOne.address, signerTwo.address, signerThree.address],
+            guardian.address,
+            maxRelease,
+            dailyLimit,
+            maxDeposit,
+            dailyDepositLimit,
+            maxLocked,
+            false,
+            delay
+          )
+        ).to.be.revertedWithCustomError(vault, 'InvalidDelay');
+      }
+      expect(await vault.limitIncreaseDelay()).to.equal(limitDelay);
+    });
+
+    it('two signers cannot raise a limit and release in the same block', async function () {
+      const big = ethers.parseEther('150');
+      const queuedAt = (await latestTimestamp()) + 1n;
+      await nextTimestamp(queuedAt);
+      await expect(queueReleaseLimits(big, big))
+        .to.emit(vault, 'LimitIncreaseQueued')
+        .withArgs(big, big, 0n, queuedAt + limitDelay);
+
+      const sourceBurnId = ethers.id('drain-attempt');
+      const signed = await signRelease({ sourceBurnId, amount: big });
+      await expect(
+        vault.release(sourceBurnId, recipient.address, big, 1, signed.expiry, signed.signatures)
+      ).to.be.revertedWithCustomError(vault, 'ReleaseLimitExceeded');
+
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
+      // One second before the delay ends (calls are estimated on the next block).
+      await ethers.provider.send('evm_mine', [Number(queuedAt + limitDelay - 2n)]);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
+      await expect(vault.executeLimitIncrease(1n))
+        .to.be.revertedWithCustomError(vault, 'QueuedNonceMismatch');
+      await nextTimestamp(queuedAt + limitDelay);
+      await vault.executeLimitIncrease(0n);
+      expect(await vault.maxReleaseAmount()).to.equal(big);
+      expect((await vault.queuedReleaseLimits()).executableAt).to.equal(0n);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+    });
+
+    it('applies decreases at once and replaces a queued increase', async function () {
+      await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
+      const lowerMaximum = ethers.parseEther('40');
+      const lowerDaily = ethers.parseEther('90');
+      await expect(queueReleaseLimits(lowerMaximum, lowerDaily))
+        .to.emit(vault, 'LimitIncreaseCancelled')
+        .withArgs(0n, deployer.address)
+        .and.to.emit(vault, 'LimitsUpdated')
+        .withArgs(lowerMaximum, lowerDaily, 1n);
+      expect(await vault.maxReleaseAmount()).to.equal(lowerMaximum);
+      expect(await vault.dailyReleaseLimit()).to.equal(lowerDaily);
+      expect((await vault.queuedReleaseLimits()).executableAt).to.equal(0n);
+      await increaseTime(limitDelay);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+    });
+
+    it('applies the lower part of a mixed change at once and queues the rest', async function () {
+      const lowerMaximum = ethers.parseEther('30');
+      const higherDaily = ethers.parseEther('400');
+      await expect(queueReleaseLimits(lowerMaximum, higherDaily))
+        .to.emit(vault, 'LimitsUpdated')
+        .withArgs(lowerMaximum, dailyLimit, 0n)
+        .and.to.emit(vault, 'LimitIncreaseQueued');
+      expect(await vault.maxReleaseAmount()).to.equal(lowerMaximum);
+      expect(await vault.dailyReleaseLimit()).to.equal(dailyLimit);
+      await increaseTime(limitDelay);
+      await vault.executeLimitIncrease(0n);
+      expect(await vault.maxReleaseAmount()).to.equal(lowerMaximum);
+      expect(await vault.dailyReleaseLimit()).to.equal(higherDaily);
+    });
+
+    it('lets only the guardian cancel a queued increase', async function () {
+      await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
+      await expect(vault.connect(outsider).cancelLimitIncrease())
+        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
+      await expect(vault.connect(signerOne).cancelLimitIncrease())
+        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
+      await expect(vault.connect(guardian).cancelLimitIncrease())
+        .to.emit(vault, 'LimitIncreaseCancelled')
+        .withArgs(0n, guardian.address);
+      await expect(vault.connect(guardian).cancelLimitIncrease())
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      await increaseTime(limitDelay);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
+    });
+
+    it('queues deposit limit increases and lets the guardian cancel them', async function () {
+      const control = await signControl({
+        action: await vault.ACTION_UPDATE_DEPOSIT_LIMITS(),
+        payloadHash: depositLimitsPayload(maxDeposit, dailyDepositLimit, ethers.parseEther('5000'))
+      });
+      await expect(
+        vault.updateDepositLimits(
+          maxDeposit,
+          dailyDepositLimit,
+          ethers.parseEther('5000'),
+          control.nonce,
+          control.expiry,
+          control.signatures
+        )
+      ).to.emit(vault, 'DepositLimitIncreaseQueued');
+      expect(await vault.maxLockedAmount()).to.equal(maxLocked);
+      await expect(vault.connect(outsider).cancelDepositLimitIncrease())
+        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
+      await expect(vault.connect(guardian).cancelDepositLimitIncrease())
+        .to.emit(vault, 'DepositLimitIncreaseCancelled')
+        .withArgs(0n, guardian.address);
+      await increaseTime(limitDelay);
+      await expect(vault.executeDepositLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+    });
+
+    it('does not run a queued increase while paused, after the grace period or after a rotation', async function () {
+      await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
+      await increaseTime(limitDelay);
+      await vault.connect(guardian).pause();
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'EnforcedPause');
+      const resume = await signControl({ action: await vault.ACTION_RESUME() });
+      await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+
+      await increaseTime(await vault.QUEUE_GRACE_PERIOD() + 1n);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'QueuedActionExpired');
+
+      await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
+      const newSigners = [replacementOne.address, replacementTwo.address, replacementThree.address];
+      const rotation = await signControl({
+        action: await vault.ACTION_ROTATE_SIGNERS(),
+        payloadHash: ethers.keccak256(
+          ethers.AbiCoder.defaultAbiCoder().encode(['address[3]'], [newSigners])
+        )
+      });
+      await vault.rotateSigners(newSigners, rotation.nonce, rotation.expiry, rotation.signatures);
+      await increaseTime(limitDelay);
+      await expect(vault.executeLimitIncrease(2n))
+        .to.be.revertedWithCustomError(vault, 'QueuedActionStale');
+      expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
+    });
+
+    it('delays a guardian change and keeps the current guardian meanwhile', async function () {
+      await expect(queueGuardian(outsider.address))
+        .to.emit(vault, 'GuardianChangeQueued')
+        .withArgs(outsider.address, 0n, anyValue);
+      expect(await vault.guardian()).to.equal(guardian.address);
+      await expect(vault.executeGuardianChange(0n))
+        .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
+      // The current guardian can still act, including while paused.
+      await vault.connect(guardian).pause();
+      await increaseTime(limitDelay);
+      await expect(vault.connect(user).executeGuardianChange(0n))
+        .to.emit(vault, 'GuardianChanged')
+        .withArgs(guardian.address, outsider.address, 0n);
+      expect(await vault.guardian()).to.equal(outsider.address);
+    });
+
+    it('lets the quorum withdraw a queued guardian change by queuing the current guardian', async function () {
+      await queueGuardian(outsider.address);
+      await expect(queueGuardian(guardian.address))
+        .to.emit(vault, 'GuardianChangeCancelled')
+        .withArgs(0n, deployer.address)
+        .and.not.to.emit(vault, 'GuardianChangeQueued');
+      await increaseTime(limitDelay);
+      await expect(vault.executeGuardianChange(0n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      expect(await vault.guardian()).to.equal(guardian.address);
+    });
+
+    it('leaves the honest guardian the whole delay to stop two stolen keys', async function () {
+      const big = ethers.parseEther('150');
+      await queueGuardian(outsider.address);
+      await queueReleaseLimits(big, big);
+
+      // The guardian sees both queued actions, cancels the increase and pauses.
+      await vault.connect(guardian).cancelLimitIncrease();
+      await vault.connect(guardian).pause();
+      await increaseTime(limitDelay);
+      await vault.executeGuardianChange(0n);
+      // Even if the stolen keys resume the vault, nothing is left to execute.
+      const resume = await signControl({ action: await vault.ACTION_RESUME() });
+      await vault.resume(resume.nonce, resume.expiry, resume.signatures);
+      await expect(vault.executeLimitIncrease(1n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
+      expect(await vault.dailyReleaseLimit()).to.equal(dailyLimit);
     });
   });
 
@@ -858,6 +1127,12 @@ describe('CronosBridgeVault', function () {
           control.signatures
         )
       )
+        .to.emit(vault, 'DepositLimitIncreaseQueued')
+        .withArgs(newMaximum, newDaily, newLocked, 0n, anyValue);
+      expect(await vault.maxDepositAmount()).to.equal(maxDeposit);
+
+      await increaseTime(limitDelay);
+      await expect(vault.connect(outsider).executeDepositLimitIncrease(0n))
         .to.emit(vault, 'DepositLimitsUpdated')
         .withArgs(newMaximum, newDaily, newLocked, 0n);
 
@@ -1030,7 +1305,7 @@ describe('CronosBridgeVault', function () {
         freshApproval.expiry,
         freshApproval.signatures
       );
-      expect(await vault.maxLockedAmount()).to.equal(newLocked);
+      expect((await vault.queuedDepositLimits()).maxLockedAmount).to.equal(newLocked);
       expect(await vault.governanceNonce()).to.equal(2n);
     });
 
@@ -1115,14 +1390,6 @@ describe('CronosBridgeVault', function () {
   });
 
   describe('acceptance gaps', function () {
-    function limitsPayload(maximum, daily) {
-      return ethers.keccak256(
-        ethers.AbiCoder.defaultAbiCoder().encode(
-          ['uint256', 'uint256'],
-          [maximum, daily]
-        )
-      );
-    }
 
     async function releaseState(sourceBurnId, to = recipient.address) {
       return {
@@ -1438,7 +1705,9 @@ describe('CronosBridgeVault', function () {
           next.expiry,
           next.signatures
         );
-        expect(await vault.maxReleaseAmount()).to.equal(newMaximum);
+        const queued = await vault.queuedReleaseLimits();
+        expect(queued.maxReleaseAmount).to.equal(newMaximum);
+        expect(queued.governanceNonce).to.equal(1n);
         expect(await vault.governanceNonce()).to.equal(2n);
       });
     });

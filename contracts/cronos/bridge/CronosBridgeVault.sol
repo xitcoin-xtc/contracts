@@ -46,8 +46,44 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     bytes32 public constant ACTION_UPDATE_DEPOSIT_LIMITS =
         keccak256("UPDATE_DEPOSIT_LIMITS");
 
+    /// @notice Window after `executableAt` in which a queued action can still
+    ///         be executed. A queued action not executed in time lapses.
+    uint256 public constant QUEUE_GRACE_PERIOD = 14 days;
+    /// @notice Upper bound for the constructor delays.
+    uint256 public constant MAX_DELAY = 365 days;
+
     IERC20 public immutable asset;
     bytes32 public immutable routeId;
+    /// @notice Minimum wait between a quorum approving a limit increase or a
+    ///         guardian change and that change taking effect.
+    uint256 public immutable limitIncreaseDelay;
+
+    /// @dev A quorum action waiting for `limitIncreaseDelay`. `executableAt`
+    ///      is zero when nothing is queued. `governanceNonce` is the nonce the
+    ///      approval consumed and `signerSetVersion` the set that signed it.
+    struct QueuedReleaseLimits {
+        uint256 maxReleaseAmount;
+        uint256 dailyReleaseLimit;
+        uint256 governanceNonce;
+        uint64 signerSetVersion;
+        uint256 executableAt;
+    }
+
+    struct QueuedDepositLimits {
+        uint256 maxDepositAmount;
+        uint256 dailyDepositLimit;
+        uint256 maxLockedAmount;
+        uint256 governanceNonce;
+        uint64 signerSetVersion;
+        uint256 executableAt;
+    }
+
+    struct QueuedGuardianChange {
+        address newGuardian;
+        uint64 signerSetVersion;
+        uint256 governanceNonce;
+        uint256 executableAt;
+    }
 
     address[3] private _signers;
     mapping(address signer => bool enabled) public isSigner;
@@ -76,6 +112,13 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
 
     mapping(bytes32 sourceBurnId => bool processed) public processedBurns;
 
+    /// @notice Release limit increase waiting for its delay, if any.
+    QueuedReleaseLimits public queuedReleaseLimits;
+    /// @notice Deposit limit increase waiting for its delay, if any.
+    QueuedDepositLimits public queuedDepositLimits;
+    /// @notice Guardian change waiting for its delay, if any.
+    QueuedGuardianChange public queuedGuardianChange;
+
     error InvalidAddress();
     error InvalidAmount();
     error InvalidRoute();
@@ -98,6 +141,12 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     error DailyDepositLimitExceeded();
     error LockedAmountCapExceeded();
     error GuardianIsSigner();
+    error InvalidDelay();
+    error NothingQueued();
+    error QueuedNonceMismatch();
+    error QueueDelayNotElapsed();
+    error QueuedActionExpired();
+    error QueuedActionStale();
 
     event Deposited(
         bytes32 indexed depositId,
@@ -144,6 +193,36 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint256 maxLockedAmount,
         uint256 governanceNonce
     );
+    event LimitIncreaseQueued(
+        uint256 maxReleaseAmount,
+        uint256 dailyReleaseLimit,
+        uint256 indexed governanceNonce,
+        uint256 executableAt
+    );
+    event LimitIncreaseCancelled(
+        uint256 indexed governanceNonce,
+        address indexed cancelledBy
+    );
+    event DepositLimitIncreaseQueued(
+        uint256 maxDepositAmount,
+        uint256 dailyDepositLimit,
+        uint256 maxLockedAmount,
+        uint256 indexed governanceNonce,
+        uint256 executableAt
+    );
+    event DepositLimitIncreaseCancelled(
+        uint256 indexed governanceNonce,
+        address indexed cancelledBy
+    );
+    event GuardianChangeQueued(
+        address indexed newGuardian,
+        uint256 indexed governanceNonce,
+        uint256 executableAt
+    );
+    event GuardianChangeCancelled(
+        uint256 indexed governanceNonce,
+        address indexed cancelledBy
+    );
 
     constructor(
         IERC20 canonicalAsset,
@@ -155,10 +234,15 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         uint256 initialMaxDepositAmount,
         uint256 initialDailyDepositLimit,
         uint256 initialMaxLockedAmount,
-        bool startPaused
+        bool startPaused,
+        uint256 initialLimitIncreaseDelay
     ) EIP712(EIP712_NAME, EIP712_VERSION) {
         if (address(canonicalAsset) == address(0)) revert InvalidAddress();
         if (canonicalRouteId == bytes32(0)) revert InvalidRoute();
+        if (
+            initialLimitIncreaseDelay == 0 ||
+            initialLimitIncreaseDelay > MAX_DELAY
+        ) revert InvalidDelay();
         _validateLimits(initialMaxReleaseAmount, initialDailyReleaseLimit);
         _validateDepositLimits(
             initialMaxDepositAmount,
@@ -168,6 +252,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
 
         asset = canonicalAsset;
         routeId = canonicalRouteId;
+        limitIncreaseDelay = initialLimitIncreaseDelay;
         // Validated after `asset` is set: the rule also refuses the asset.
         if (!_isValidRecipient(initialGuardian)) revert InvalidAddress();
         guardian = initialGuardian;
@@ -360,6 +445,12 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     }
 
     /// @notice Updates per-release and daily release limits by signer quorum.
+    /// @dev A change that raises neither value takes effect immediately. A
+    ///      change that raises either value is queued for `limitIncreaseDelay`
+    ///      and executed with `executeLimitIncrease`; meanwhile the lower of
+    ///      the current and requested value applies to each limit, so the
+    ///      decreasing part never waits. Any later call replaces a queued
+    ///      increase, and the guardian can cancel it.
     function updateLimits(
         uint256 newMaxReleaseAmount,
         uint256 newDailyReleaseLimit,
@@ -378,21 +469,79 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             signatures
         );
 
-        maxReleaseAmount = newMaxReleaseAmount;
-        dailyReleaseLimit = newDailyReleaseLimit;
+        _clearQueuedReleaseLimits();
 
-        emit LimitsUpdated(
+        uint256 currentMax = maxReleaseAmount;
+        uint256 currentDaily = dailyReleaseLimit;
+        if (
+            newMaxReleaseAmount <= currentMax &&
+            newDailyReleaseLimit <= currentDaily
+        ) {
+            _setReleaseLimits(
+                newMaxReleaseAmount,
+                newDailyReleaseLimit,
+                consumedNonce
+            );
+            return;
+        }
+
+        // The component-wise minimum of two valid pairs is itself valid.
+        uint256 tightenedMax = _min(currentMax, newMaxReleaseAmount);
+        uint256 tightenedDaily = _min(currentDaily, newDailyReleaseLimit);
+        if (tightenedMax != currentMax || tightenedDaily != currentDaily) {
+            _setReleaseLimits(tightenedMax, tightenedDaily, consumedNonce);
+        }
+
+        uint256 executableAt = block.timestamp + limitIncreaseDelay;
+        queuedReleaseLimits = QueuedReleaseLimits({
+            maxReleaseAmount: newMaxReleaseAmount,
+            dailyReleaseLimit: newDailyReleaseLimit,
+            governanceNonce: consumedNonce,
+            signerSetVersion: signerSetVersion,
+            executableAt: executableAt
+        });
+        emit LimitIncreaseQueued(
             newMaxReleaseAmount,
             newDailyReleaseLimit,
-            consumedNonce
+            consumedNonce,
+            executableAt
         );
+    }
+
+    /// @notice Applies a queued release limit increase once its delay has
+    ///         passed. Anyone may call it; the values were approved by quorum.
+    /// @param queuedNonce Governance nonce that queued the increase.
+    function executeLimitIncrease(uint256 queuedNonce) external whenNotPaused {
+        QueuedReleaseLimits memory queued = queuedReleaseLimits;
+        _checkQueued(
+            queued.executableAt,
+            queued.governanceNonce,
+            queued.signerSetVersion,
+            queuedNonce
+        );
+        delete queuedReleaseLimits;
+        _setReleaseLimits(
+            queued.maxReleaseAmount,
+            queued.dailyReleaseLimit,
+            queuedNonce
+        );
+    }
+
+    /// @notice Lets the guardian cancel a queued release limit increase.
+    function cancelLimitIncrease() external {
+        if (msg.sender != guardian) revert UnauthorizedGuardian();
+        if (queuedReleaseLimits.executableAt == 0) revert NothingQueued();
+        _clearQueuedReleaseLimits();
     }
 
     /// @notice Updates per-deposit, daily deposit and total locked limits by
     ///         signer quorum.
-    /// @dev Takes effect immediately and does not reset the current day's
-    ///      deposit total. A cap below the current balance is accepted and
-    ///      blocks deposits until releases bring the balance back under it.
+    /// @dev A change that raises none of the three values takes effect
+    ///      immediately; one that raises any of them is queued exactly like
+    ///      `updateLimits` and executed with `executeDepositLimitIncrease`.
+    ///      Neither path resets the current day's deposit total. A cap below
+    ///      the current balance is accepted and blocks deposits until releases
+    ///      bring the balance back under it.
     function updateDepositLimits(
         uint256 newMaxDepositAmount,
         uint256 newDailyDepositLimit,
@@ -419,12 +568,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             deadline,
             signatures
         );
-
-        maxDepositAmount = newMaxDepositAmount;
-        dailyDepositLimit = newDailyDepositLimit;
-        maxLockedAmount = newMaxLockedAmount;
-
-        emit DepositLimitsUpdated(
+        _applyOrQueueDepositLimits(
             newMaxDepositAmount,
             newDailyDepositLimit,
             newMaxLockedAmount,
@@ -432,7 +576,100 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         );
     }
 
-    /// @notice Changes the emergency guardian by signer quorum.
+    function _applyOrQueueDepositLimits(
+        uint256 newMaxDepositAmount,
+        uint256 newDailyDepositLimit,
+        uint256 newMaxLockedAmount,
+        uint256 consumedNonce
+    ) internal {
+        _clearQueuedDepositLimits();
+
+        uint256 currentMax = maxDepositAmount;
+        uint256 currentDaily = dailyDepositLimit;
+        uint256 currentLocked = maxLockedAmount;
+        if (
+            newMaxDepositAmount <= currentMax &&
+            newDailyDepositLimit <= currentDaily &&
+            newMaxLockedAmount <= currentLocked
+        ) {
+            _setDepositLimits(
+                newMaxDepositAmount,
+                newDailyDepositLimit,
+                newMaxLockedAmount,
+                consumedNonce
+            );
+            return;
+        }
+
+        uint256 tightenedMax = _min(currentMax, newMaxDepositAmount);
+        uint256 tightenedDaily = _min(currentDaily, newDailyDepositLimit);
+        uint256 tightenedLocked = _min(currentLocked, newMaxLockedAmount);
+        if (
+            tightenedMax != currentMax ||
+            tightenedDaily != currentDaily ||
+            tightenedLocked != currentLocked
+        ) {
+            _setDepositLimits(
+                tightenedMax,
+                tightenedDaily,
+                tightenedLocked,
+                consumedNonce
+            );
+        }
+
+        uint256 executableAt = block.timestamp + limitIncreaseDelay;
+        queuedDepositLimits = QueuedDepositLimits({
+            maxDepositAmount: newMaxDepositAmount,
+            dailyDepositLimit: newDailyDepositLimit,
+            maxLockedAmount: newMaxLockedAmount,
+            governanceNonce: consumedNonce,
+            signerSetVersion: signerSetVersion,
+            executableAt: executableAt
+        });
+        emit DepositLimitIncreaseQueued(
+            newMaxDepositAmount,
+            newDailyDepositLimit,
+            newMaxLockedAmount,
+            consumedNonce,
+            executableAt
+        );
+    }
+
+    /// @notice Applies a queued deposit limit increase once its delay has
+    ///         passed. Anyone may call it.
+    /// @param queuedNonce Governance nonce that queued the increase.
+    function executeDepositLimitIncrease(
+        uint256 queuedNonce
+    ) external whenNotPaused {
+        QueuedDepositLimits memory queued = queuedDepositLimits;
+        _checkQueued(
+            queued.executableAt,
+            queued.governanceNonce,
+            queued.signerSetVersion,
+            queuedNonce
+        );
+        delete queuedDepositLimits;
+        _setDepositLimits(
+            queued.maxDepositAmount,
+            queued.dailyDepositLimit,
+            queued.maxLockedAmount,
+            queuedNonce
+        );
+    }
+
+    /// @notice Lets the guardian cancel a queued deposit limit increase.
+    function cancelDepositLimitIncrease() external {
+        if (msg.sender != guardian) revert UnauthorizedGuardian();
+        if (queuedDepositLimits.executableAt == 0) revert NothingQueued();
+        _clearQueuedDepositLimits();
+    }
+
+    /// @notice Queues a guardian change approved by signer quorum.
+    /// @dev The change takes effect through `executeGuardianChange` after
+    ///      `limitIncreaseDelay`, so a quorum cannot replace the guardian and
+    ///      raise limits before the current guardian can react. Any later call
+    ///      replaces the queued change; the quorum cancels one by queuing the
+    ///      current guardian. The guardian cannot cancel its own replacement.
     function changeGuardian(
         address newGuardian,
         uint256 nonce,
@@ -449,9 +686,34 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             signatures
         );
 
+        _clearQueuedGuardianChange();
+        if (newGuardian == guardian) return;
+        uint256 executableAt = block.timestamp + limitIncreaseDelay;
+        queuedGuardianChange = QueuedGuardianChange({
+            newGuardian: newGuardian,
+            signerSetVersion: signerSetVersion,
+            governanceNonce: consumedNonce,
+            executableAt: executableAt
+        });
+        emit GuardianChangeQueued(newGuardian, consumedNonce, executableAt);
+    }
+
+    /// @notice Applies a queued guardian change once its delay has passed.
+    ///         Anyone may call it, also while the vault is paused.
+    /// @param queuedNonce Governance nonce that queued the change.
+    function executeGuardianChange(uint256 queuedNonce) external {
+        QueuedGuardianChange memory queued = queuedGuardianChange;
+        _checkQueued(
+            queued.executableAt,
+            queued.governanceNonce,
+            queued.signerSetVersion,
+            queuedNonce
+        );
+        delete queuedGuardianChange;
+
         address previousGuardian = guardian;
-        guardian = newGuardian;
-        emit GuardianChanged(previousGuardian, newGuardian, consumedNonce);
+        guardian = queued.newGuardian;
+        emit GuardianChanged(previousGuardian, queued.newGuardian, queuedNonce);
     }
 
     /// @notice Recovers an unrelated ERC-20 sent to the vault by mistake.
@@ -494,6 +756,84 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             amount,
             consumedNonce
         );
+    }
+
+    /// @dev A queued action runs only with the nonce that queued it, after its
+    ///      delay, within the grace period, and while the signer set that
+    ///      approved it is still the current one.
+    function _checkQueued(
+        uint256 executableAt,
+        uint256 queuedGovernanceNonce,
+        uint64 queuedSignerSetVersion,
+        uint256 expectedNonce
+    ) internal view {
+        if (executableAt == 0) revert NothingQueued();
+        if (queuedGovernanceNonce != expectedNonce) {
+            revert QueuedNonceMismatch();
+        }
+        if (queuedSignerSetVersion != signerSetVersion) {
+            revert QueuedActionStale();
+        }
+        if (block.timestamp < executableAt) revert QueueDelayNotElapsed();
+        if (block.timestamp > executableAt + QUEUE_GRACE_PERIOD) {
+            revert QueuedActionExpired();
+        }
+    }
+
+    function _clearQueuedReleaseLimits() internal {
+        if (queuedReleaseLimits.executableAt == 0) return;
+        uint256 queuedNonce = queuedReleaseLimits.governanceNonce;
+        delete queuedReleaseLimits;
+        emit LimitIncreaseCancelled(queuedNonce, msg.sender);
+    }
+
+    function _clearQueuedDepositLimits() internal {
+        if (queuedDepositLimits.executableAt == 0) return;
+        uint256 queuedNonce = queuedDepositLimits.governanceNonce;
+        delete queuedDepositLimits;
+        emit DepositLimitIncreaseCancelled(queuedNonce, msg.sender);
+    }
+
+    function _clearQueuedGuardianChange() internal {
+        if (queuedGuardianChange.executableAt == 0) return;
+        uint256 queuedNonce = queuedGuardianChange.governanceNonce;
+        delete queuedGuardianChange;
+        emit GuardianChangeCancelled(queuedNonce, msg.sender);
+    }
+
+    function _setReleaseLimits(
+        uint256 newMaxReleaseAmount,
+        uint256 newDailyReleaseLimit,
+        uint256 governanceNonceUsed
+    ) internal {
+        maxReleaseAmount = newMaxReleaseAmount;
+        dailyReleaseLimit = newDailyReleaseLimit;
+        emit LimitsUpdated(
+            newMaxReleaseAmount,
+            newDailyReleaseLimit,
+            governanceNonceUsed
+        );
+    }
+
+    function _setDepositLimits(
+        uint256 newMaxDepositAmount,
+        uint256 newDailyDepositLimit,
+        uint256 newMaxLockedAmount,
+        uint256 governanceNonceUsed
+    ) internal {
+        maxDepositAmount = newMaxDepositAmount;
+        dailyDepositLimit = newDailyDepositLimit;
+        maxLockedAmount = newMaxLockedAmount;
+        emit DepositLimitsUpdated(
+            newMaxDepositAmount,
+            newDailyDepositLimit,
+            newMaxLockedAmount,
+            governanceNonceUsed
+        );
+    }
+
+    function _min(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a < b ? a : b;
     }
 
     function _authorizeControl(

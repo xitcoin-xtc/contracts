@@ -21,7 +21,8 @@ abstract contract VaultAttackFixture is BridgeTestBase {
     function _deployVault(IERC20 asset) internal returns (CronosBridgeVault) {
         return new CronosBridgeVault(
             asset, ROUTE, [vm.addr(1), vm.addr(2), vm.addr(3)], GUARDIAN,
-            10_000, 100_000, 10_000, 100_000, 2_000_000, false
+            10_000, 100_000, 10_000, 100_000, 2_000_000, false,
+            1 hours
         );
     }
 
