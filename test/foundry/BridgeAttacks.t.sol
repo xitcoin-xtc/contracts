@@ -419,8 +419,9 @@ contract VaultRecoveryTest is VaultAttackFixture {
         }
     }
 
-    /// The recovery admin cannot release, pause, change limits or the
-    /// guardian, rescue tokens, or touch queued limit increases.
+    /// Apart from proposing a recovery and cancelling queued actions, the
+    /// recovery admin cannot release, pause, change limits or the guardian,
+    /// rescue tokens or execute anything early.
     function testFuzz_recoveryAdminHasNoOtherPower(uint256 burnSeed, uint256 amountSeed) public {
         bytes32 burn = _burn(burnSeed);
         uint256 amount = _amount(amountSeed);
@@ -450,6 +451,33 @@ contract VaultRecoveryTest is VaultAttackFixture {
         _requireUntouched(vault, token, burn, LIQUIDITY);
         require(vault.maxReleaseAmount() == 10_000 && vault.guardian() == GUARDIAN, "settings changed");
         require(vault.governanceNonce() == 0 && !vault.paused(), "governance changed");
+    }
+
+    /// On Cronos mainnet the constructor enforces minimum delays; elsewhere any
+    /// non-zero delay is accepted.
+    function testFuzz_mainnetMinimumDelays(uint256 limitSeed, uint256 recoverySeed) public {
+        uint256 limitDelay = _bound(limitSeed, 1, 10 days);
+        uint256 recoveryDelay = _bound(recoverySeed, limitDelay, 30 days);
+        bool valid = limitDelay >= 3 days && recoveryDelay >= 7 days;
+        uint256 originalChain = block.chainid;
+        vm.chainId(25);
+        (bool ok, bytes4 err) = _try(
+            address(this),
+            abi.encodeCall(this.deployWithDelays, (limitDelay, recoveryDelay))
+        );
+        vm.chainId(originalChain);
+        require(ok == valid, "mainnet minimum delays");
+        if (!ok) require(err == CronosBridgeVault.InvalidDelay.selector, "delay error");
+        (ok, ) = _try(address(this), abi.encodeCall(this.deployWithDelays, (limitDelay, recoveryDelay)));
+        require(ok, "other chains accept short delays");
+    }
+
+    function deployWithDelays(uint256 limitDelay, uint256 recoveryDelay) external {
+        new CronosBridgeVault(
+            token, ROUTE, [vm.addr(1), vm.addr(2), vm.addr(3)], GUARDIAN,
+            10_000, 100_000, 10_000, 100_000, 2_000_000, false,
+            CronosBridgeVault.GovernanceConfig(limitDelay, RECOVERY_ADMIN, recoveryDelay)
+        );
     }
 
     /// The guardian or the current quorum can cancel; a quorum rotation in

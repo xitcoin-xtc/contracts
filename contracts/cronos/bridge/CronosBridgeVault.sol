@@ -56,6 +56,14 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     uint256 public constant QUEUE_GRACE_PERIOD = 14 days;
     /// @notice Upper bound for the constructor delays.
     uint256 public constant MAX_DELAY = 365 days;
+    /// @notice Cronos mainnet chain ID, on which the minimum delays apply.
+    uint256 public constant CRONOS_MAINNET_CHAIN_ID = 25;
+    /// @notice Minimum `limitIncreaseDelay` on Cronos mainnet. It must exceed
+    ///         the recovery admin's own execution delay (48 hours for the XTC
+    ///         timelock) so that the recovery admin can cancel in time.
+    uint256 public constant MIN_MAINNET_LIMIT_INCREASE_DELAY = 3 days;
+    /// @notice Minimum `recoveryDelay` on Cronos mainnet.
+    uint256 public constant MIN_MAINNET_RECOVERY_DELAY = 7 days;
 
     /// @notice Where a queued action stands. `None`: nothing queued.
     ///         `Waiting`: delay not over. `Ready`: executable now (limit
@@ -73,10 +81,15 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///         `Superseded`: replaced by a later approval or proposal of the
     ///         same kind. `SignerSetChanged`: the signer set changed, so the
     ///         approval of the previous set no longer applies.
+    ///         `RecoveryAdmin`: cancelled by the recovery admin
+    ///         (`cancelledBy`). `GuardianChanged`: a new guardian took office,
+    ///         and every pending increase or rotation restarts under it.
     enum CancelReason {
         Guardian,
         Superseded,
-        SignerSetChanged
+        SignerSetChanged,
+        RecoveryAdmin,
+        GuardianChanged
     }
 
     IERC20 public immutable asset;
@@ -211,6 +224,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     error QueuedActionStale();
     error UnauthorizedRecoveryAdmin();
     error GuardianCancelLimitReached();
+    error UnauthorizedCanceller();
 
     event Deposited(
         bytes32 indexed depositId,
@@ -333,8 +347,9 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @notice A queued action was removed without being executed. `action`
     ///         is the control action that queued it (or `RECOVERY_ROTATION`),
     ///         `queuedId` its queuing nonce (or recovery proposal id).
-    ///         `cancelledBy` is the guardian for `CancelReason.Guardian` and
-    ///         the zero address for the automatic reasons.
+    ///         `cancelledBy` is the guardian for `CancelReason.Guardian`, the
+    ///         recovery admin for `CancelReason.RecoveryAdmin` and the zero
+    ///         address for the automatic reasons.
     event QueuedActionCancelled(
         bytes32 indexed action,
         uint256 indexed queuedId,
@@ -361,6 +376,11 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             governance.limitIncreaseDelay == 0 ||
             governance.recoveryDelay < governance.limitIncreaseDelay ||
             governance.recoveryDelay > MAX_DELAY
+        ) revert InvalidDelay();
+        if (
+            block.chainid == CRONOS_MAINNET_CHAIN_ID &&
+            (governance.limitIncreaseDelay < MIN_MAINNET_LIMIT_INCREASE_DELAY ||
+                governance.recoveryDelay < MIN_MAINNET_RECOVERY_DELAY)
         ) revert InvalidDelay();
         _validateLimits(initialMaxReleaseAmount, initialDailyReleaseLimit);
         _validateDepositLimits(
@@ -565,10 +585,14 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     // A quorum approval that raises a limit, replaces the guardian or rotates
     // the signers is queued for `limitIncreaseDelay` and can be executed by
     // anyone afterwards. During the delay the guardian can cancel a queued
-    // limit increase or signer rotation and pause. Stolen signer keys are
-    // therefore contained by the delays and the guardian, not prevented: two
-    // stolen keys can still release up to the limits in force, resume after
-    // a pause and veto a recovery proposal. Recovery covers lost keys.
+    // limit increase or signer rotation and pause, and the recovery admin can
+    // cancel any of the three, including a guardian change. When a new
+    // guardian takes office, every pending increase and rotation is dropped,
+    // so the new guardian (and the recovery admin) always have a full delay.
+    // Stolen signer keys are therefore contained by the delays, the guardian
+    // and the recovery admin, not prevented: two stolen keys can still
+    // release up to the limits in force, resume after a pause and veto a
+    // recovery proposal. Recovery covers lost keys.
     // ------------------------------------------------------------------
 
     /// @notice Queues a rotation of all three bridge signers approved by the
@@ -613,11 +637,12 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         );
     }
 
-    /// @notice Lets the guardian cancel a queued signer rotation.
+    /// @notice Lets the guardian or the recovery admin cancel a queued signer
+    ///         rotation.
     function cancelSignerRotation() external {
-        _onlyGuardian();
+        CancelReason reason = _cancellerReason();
         if (_rotationQueue.slot.executableAt == 0) revert NothingQueued();
-        _dropRotation(CancelReason.Guardian);
+        _dropRotation(reason);
     }
 
     /// @notice Updates per-release and daily release limits by signer quorum.
@@ -670,11 +695,12 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         );
     }
 
-    /// @notice Lets the guardian cancel a queued release limit increase.
+    /// @notice Lets the guardian or the recovery admin cancel a queued release
+    ///         limit increase.
     function cancelLimitIncrease() external {
-        _onlyGuardian();
+        CancelReason reason = _cancellerReason();
         if (_releaseQueue.slot.executableAt == 0) revert NothingQueued();
-        _dropRelease(CancelReason.Guardian);
+        _dropRelease(reason);
     }
 
     /// @notice Updates per-deposit, daily deposit and total locked limits by
@@ -746,11 +772,21 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         );
     }
 
-    /// @notice Lets the guardian cancel a queued deposit limit increase.
+    /// @notice Lets the guardian or the recovery admin cancel a queued deposit
+    ///         limit increase.
     function cancelDepositLimitIncrease() external {
-        _onlyGuardian();
+        CancelReason reason = _cancellerReason();
         if (_depositQueue.slot.executableAt == 0) revert NothingQueued();
-        _dropDeposit(CancelReason.Guardian);
+        _dropDeposit(reason);
+    }
+
+    /// @notice Lets the recovery admin cancel a queued guardian change. The
+    ///         guardian itself cannot: a lost or hostile guardian must stay
+    ///         replaceable by the quorum.
+    function cancelGuardianChange() external {
+        if (msg.sender != recoveryAdmin) revert UnauthorizedCanceller();
+        if (_guardianQueue.slot.executableAt == 0) revert NothingQueued();
+        _dropGuardianChange(CancelReason.RecoveryAdmin);
     }
 
     /// @notice Queues a guardian change approved by signer quorum.
@@ -759,7 +795,10 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     ///      raise limits before the current guardian can react. Any later call
     ///      replaces the queued change; approving the current guardian
     ///      withdraws it. The guardian cannot cancel its own replacement, so
-    ///      a lost or hostile guardian can always be replaced by the quorum.
+    ///      a lost or hostile guardian can always be replaced by the quorum;
+    ///      the recovery admin can cancel it (`cancelGuardianChange`). When it
+    ///      executes, queued limit increases and signer rotations are dropped
+    ///      and the guardian's recovery-cancel allowance is reset.
     function changeGuardian(
         address newGuardian,
         uint256 nonce,
@@ -798,7 +837,7 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         delete _guardianQueue;
 
         address previousGuardian = guardian;
-        guardian = queued.newGuardian;
+        _installGuardian(queued.newGuardian);
         emit GuardianChangeExecuted(
             previousGuardian,
             queued.newGuardian,
@@ -815,8 +854,11 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
     /// @dev Only `recoveryAdmin`. Executable by anyone after `recoveryDelay`,
     ///      within `QUEUE_GRACE_PERIOD`. The current quorum can veto it at any
     ///      time; the guardian can cancel at most one proposal per
-    ///      `2 * recoveryDelay`, so a hostile guardian can delay a recovery but
-    ///      not block it, and the proposal replaces that guardian. A signer
+    ///      `2 * recoveryDelay` (reset when the guardian changes), so a hostile
+    ///      guardian can delay a recovery but not block it, and the proposal
+    ///      replaces that guardian. The recovery admin's own execution delay
+    ///      must be shorter than `recoveryDelay`. Against a compromised
+    ///      recovery admin, the defence is the quorum veto. A signer
     ///      rotation executed in between voids it. A new proposal replaces the
     ///      previous one and restarts the delay.
     function proposeRecoveryRotation(
@@ -854,8 +896,8 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         _requireSeparation(queued.newSigners, queued.newGuardian);
         delete _recoveryQueue;
 
-        guardian = queued.newGuardian;
         _replaceSigners(queued.newSigners);
+        _installGuardian(queued.newGuardian);
         emit RecoveryRotationExecuted(
             proposalId,
             signerSetVersion,
@@ -1071,6 +1113,24 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
         if (msg.sender != guardian) revert UnauthorizedGuardian();
     }
 
+    /// @dev The guardian and the recovery admin may cancel queued limit
+    ///      increases and signer rotations.
+    function _cancellerReason() internal view returns (CancelReason) {
+        if (msg.sender == guardian) return CancelReason.Guardian;
+        if (msg.sender == recoveryAdmin) return CancelReason.RecoveryAdmin;
+        revert UnauthorizedCanceller();
+    }
+
+    /// @dev A new guardian gets a full delay on every pending increase and
+    ///      rotation, and its own recovery-cancel allowance.
+    function _installGuardian(address newGuardian) internal {
+        guardian = newGuardian;
+        lastGuardianRecoveryCancelAt = 0;
+        _dropRelease(CancelReason.GuardianChanged);
+        _dropDeposit(CancelReason.GuardianChanged);
+        _dropRotation(CancelReason.GuardianChanged);
+    }
+
     function _queueState(QueueSlot memory slot) internal view returns (QueueState) {
         if (slot.executableAt == 0 || slot.signerSetVersion != signerSetVersion) {
             return QueueState.None;
@@ -1106,7 +1166,10 @@ contract CronosBridgeVault is EIP712, Pausable, ReentrancyGuard {
             action,
             queuedId,
             reason,
-            reason == CancelReason.Guardian ? msg.sender : address(0)
+            reason == CancelReason.Guardian ||
+                reason == CancelReason.RecoveryAdmin
+                ? msg.sender
+                : address(0)
         );
     }
 
