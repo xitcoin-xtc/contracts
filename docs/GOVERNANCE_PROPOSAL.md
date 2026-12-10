@@ -30,8 +30,9 @@ fixes:
 - the immutable `recoveryAdmin` (the XTC timelock) can propose a new signer
   set and guardian that become executable after `recoveryDelay` (30 days in
   production); the current quorum can veto it except while the guardian holds
-  the pause, a veto bars new proposals for `recoveryDelay`, the guardian can
-  cancel at most one proposal per `2 * recoveryDelay` (reset when the
+  the pause, a veto or a guardian cancel bars new proposals for
+  `recoveryDelay`, the guardian can cancel at most one proposal per
+  `2 * recoveryDelay + limitIncreaseDelay` (reset when the
   guardian changes), rotations and guardian changes cannot execute while a
   recovery is under way during a guardian pause, and the recovery admin has
   no other power beyond rate-limited cancels;
