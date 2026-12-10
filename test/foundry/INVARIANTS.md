@@ -13,7 +13,8 @@ an audit or a formal proof.
 sequences of deposits, donations, honest releases, copied and mutated
 releases, forged releases, honest and forged control actions (signer
 rotation included), approvals pre-signed before a rotation, execution and
-guardian cancellation of queued limit increases and guardian changes,
+guardian cancellation of queued limit increases, guardian changes and signer
+rotations,
 guardian and outsider pauses, rescues and time jumps. A second vault with the same signers
 on the same chain receives cross-vault replays. After every call:
 
@@ -22,7 +23,7 @@ on the same chain receives cross-vault replays. After every call:
 | Vault balance == initial + deposits + donations − releases | `_custodyConservation` |
 | Each burn ID is released at most once; `processedBurns` marks exactly the paid burns | `_burnReleasedAtMostOnce` |
 | Every release respected `maxReleaseAmount` and `dailyReleaseLimit` in force; `releasedToday` is the sum of the day's releases | `_releaseLimits` |
-| A call is accepted exactly when the specification allows it (queued actions only after their delay, inside the grace period, with the queuing nonce and signer set); a rejected call changes no state; a quorum approval never raises a limit or replaces the guardian in the same call | `_acceptanceMatchesSpecification`, `_releaseLimits` |
+| A call is accepted exactly when the specification allows it (queued actions only after their delay, inside the grace period, with the queuing nonce and signer set); a rejected call changes no state; a quorum approval never raises a limit, replaces the guardian or rotates the signers in the same call | `_acceptanceMatchesSpecification`, `_releaseLimits` |
 | Releases and control actions need 2 of the current 3 signers, the current nonce and the current signer-set version; rotated-out, outsider, duplicate, high-s, compact, malformed and expired signatures never count | `_onlyCurrentQuorumAuthorizes` |
 | Signatures for another chain ID, another vault or another EIP-712 domain never count | `_noCrossDomainReplay` |
 | While paused, no deposit or release moves XTC; only the guardian pauses; only a quorum resumes | `_pausedMeansNoMovement` |
@@ -57,15 +58,16 @@ day rollover, and tokens that return false, under-deliver, charge a fee or
 call back into the vault or escrow. `RescueDoubleEntryTest` checks that a
 token address sharing XTC's balance ledger cannot be rescued.
 `VaultRecoveryTest` checks that a recovery rotation runs only inside its
-window, can be cancelled by the guardian or the quorum, is voided by a quorum
-rotation, and that the recovery admin has no other power.
+window and replaces the guardian, can be cancelled by the guardian or the
+quorum, is removed by an executed quorum rotation, and that the recovery admin
+has no other power.
 
 ## Outside what these tests can show
 
 - Whether the signer service only signs real, final Xitcoin burns, and the
   security of the signer keys. A compromised 2-of-3 quorum can release up to
-  the limits in force, resume and rotate the signers; raising limits or
-  replacing the guardian waits for the delay. The tests treat the quorum as
+  the limits in force, resume and veto a recovery; raising limits, replacing
+  the guardian or rotating the signers waits for the delay. The tests treat the quorum as
   the authority it is.
 - The XTC token itself. The adversarial token models show what the vault and
   escrow do if the token misbehaves; the escrow does not check how much a
