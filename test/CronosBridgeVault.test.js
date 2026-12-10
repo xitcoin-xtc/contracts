@@ -27,6 +27,7 @@ describe('CronosBridgeVault', function () {
   let replacementTwo;
   let replacementThree;
   let recoveryAdmin;
+  let spareGuardian;
   let token;
   let vault;
 
@@ -174,6 +175,30 @@ describe('CronosBridgeVault', function () {
     );
   }
 
+  function signersPayload(list) {
+    return ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(['address[3]'], [list])
+    );
+  }
+
+  // Queues a signer rotation with the current quorum, waits for the delay and
+  // executes it.
+  async function rotateNow(newSigners, signers) {
+    const rotation = await signControl({
+      action: await vault.ACTION_ROTATE_SIGNERS(),
+      payloadHash: signersPayload(newSigners),
+      ...(signers ? { signers } : {})
+    });
+    await vault.rotateSigners(
+      newSigners,
+      rotation.nonce,
+      rotation.expiry,
+      rotation.signatures
+    );
+    await increaseTime(limitDelay);
+    return vault.executeSignerRotation(rotation.nonce);
+  }
+
   async function increaseTime(seconds) {
     await ethers.provider.send('evm_increaseTime', [Number(seconds)]);
     await ethers.provider.send('evm_mine', []);
@@ -217,7 +242,8 @@ describe('CronosBridgeVault', function () {
       replacementOne,
       replacementTwo,
       replacementThree,
-      recoveryAdmin
+      recoveryAdmin,
+      spareGuardian
     ] = await ethers.getSigners();
 
     const Token = await ethers.getContractFactory('MockERC20');
@@ -676,23 +702,29 @@ describe('CronosBridgeVault', function () {
         replacementTwo.address,
         replacementThree.address
       ];
-      const payloadHash = ethers.keccak256(
-        ethers.AbiCoder.defaultAbiCoder().encode(
-          ['address[3]'],
-          [newSigners]
-        )
-      );
       const rotation = await signControl({
         action: await vault.ACTION_ROTATE_SIGNERS(),
-        payloadHash
+        payloadHash: signersPayload(newSigners)
       });
-
-      await vault.rotateSigners(
-        newSigners,
-        rotation.nonce,
-        rotation.expiry,
-        rotation.signatures
-      );
+      await expect(
+        vault.rotateSigners(
+          newSigners,
+          rotation.nonce,
+          rotation.expiry,
+          rotation.signatures
+        )
+      )
+        .to.emit(vault, 'SignerRotationQueued')
+        .withArgs(...newSigners, 0n, anyValue);
+      // Queued, not applied: the current set still signs.
+      expect(await vault.signerSetVersion()).to.equal(1n);
+      expect(await vault.isSigner(signerOne.address)).to.equal(true);
+      await expect(vault.executeSignerRotation(0n))
+        .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
+      await increaseTime(limitDelay);
+      await expect(vault.connect(outsider).executeSignerRotation(0n))
+        .to.emit(vault, 'SignerRotationExecuted')
+        .withArgs(2n, ...newSigners, 0n);
 
       expect(await vault.signerSetVersion()).to.equal(2n);
       expect(await vault.isSigner(signerOne.address)).to.equal(false);
@@ -762,7 +794,7 @@ describe('CronosBridgeVault', function () {
       expect(await vault.dailyReleaseLimit()).to.equal(dailyLimit);
       await increaseTime(limitDelay);
       await expect(vault.connect(outsider).executeLimitIncrease(0n))
-        .to.emit(vault, 'LimitsUpdated')
+        .to.emit(vault, 'LimitIncreaseExecuted')
         .withArgs(newMaximum, newDaily, 0n);
 
       expect(await vault.maxReleaseAmount()).to.equal(newMaximum);
@@ -781,16 +813,38 @@ describe('CronosBridgeVault', function () {
     });
   });
 
-  describe('delayed limit increases and guardian changes', function () {
-    async function queueReleaseLimits(maximum, daily, signers) {
+  describe('delayed limit increases, guardian changes and signer rotations', function () {
+    const GUARDIAN_REASON = 0;
+    const SUPERSEDED = 1;
+    const SIGNER_SET_CHANGED = 2;
+    const NONE = 0n;
+    const WAITING = 1n;
+    const READY = 2n;
+    const EXPIRED = 3n;
+
+    async function queueReleaseLimits(maximum, daily) {
       const control = await signControl({
         action: await vault.ACTION_UPDATE_LIMITS(),
-        payloadHash: limitsPayload(maximum, daily),
-        ...(signers ? { signers } : {})
+        payloadHash: limitsPayload(maximum, daily)
       });
       return vault.updateLimits(
         maximum,
         daily,
+        control.nonce,
+        control.expiry,
+        control.signatures
+      );
+    }
+
+    async function queueDepositLimits(maximum, daily, locked) {
+      const control = await signControl({
+        action: await vault.ACTION_UPDATE_DEPOSIT_LIMITS(),
+        payloadHash: depositLimitsPayload(maximum, daily, locked)
+      });
+      return vault.updateDepositLimits(
+        maximum,
+        daily,
+        locked,
         control.nonce,
         control.expiry,
         control.signatures
@@ -804,6 +858,19 @@ describe('CronosBridgeVault', function () {
       });
       return vault.changeGuardian(
         newGuardian,
+        control.nonce,
+        control.expiry,
+        control.signatures
+      );
+    }
+
+    async function queueRotation(newSigners) {
+      const control = await signControl({
+        action: await vault.ACTION_ROTATE_SIGNERS(),
+        payloadHash: signersPayload(newSigners)
+      });
+      return vault.rotateSigners(
+        newSigners,
         control.nonce,
         control.expiry,
         control.signatures
@@ -832,6 +899,24 @@ describe('CronosBridgeVault', function () {
       expect(await vault.limitIncreaseDelay()).to.equal(limitDelay);
     });
 
+    it('keeps every single deposit refundable: maxDepositAmount <= maxReleaseAmount', async function () {
+      await expect(deployVault({ maxDeposit: maxRelease + 1n, dailyDepositLimit: maxLocked }))
+        .to.be.revertedWithCustomError(vault, 'InvalidDepositLimits');
+      await expect(queueReleaseLimits(maxDeposit - 1n, dailyLimit))
+        .to.be.revertedWithCustomError(vault, 'InvalidAmount');
+      await expect(queueDepositLimits(maxRelease + 1n, maxLocked, maxLocked))
+        .to.be.revertedWithCustomError(vault, 'InvalidDepositLimits');
+      expect(await vault.governanceNonce()).to.equal(0n);
+
+      // A queued deposit increase cannot outrun a later release decrease.
+      await queueDepositLimits(maxRelease, maxLocked, maxLocked);
+      await queueReleaseLimits(maxDeposit, dailyLimit);
+      await increaseTime(limitDelay);
+      await expect(vault.executeDepositLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'InvalidDepositLimits');
+      expect(await vault.maxDepositAmount()).to.equal(maxDeposit);
+    });
+
     it('two signers cannot raise a limit and release in the same block', async function () {
       const big = ethers.parseEther('150');
       const queuedAt = (await latestTimestamp()) + 1n;
@@ -855,20 +940,23 @@ describe('CronosBridgeVault', function () {
       await expect(vault.executeLimitIncrease(1n))
         .to.be.revertedWithCustomError(vault, 'QueuedNonceMismatch');
       await nextTimestamp(queuedAt + limitDelay);
-      await vault.executeLimitIncrease(0n);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.emit(vault, 'LimitIncreaseExecuted')
+        .withArgs(big, big, 0n)
+        .and.not.to.emit(vault, 'LimitsUpdated');
       expect(await vault.maxReleaseAmount()).to.equal(big);
-      expect((await vault.queuedReleaseLimits()).executableAt).to.equal(0n);
+      expect((await vault.queuedReleaseLimits()).state).to.equal(NONE);
       await expect(vault.executeLimitIncrease(0n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
     });
 
     it('applies decreases at once and replaces a queued increase', async function () {
       await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
-      const lowerMaximum = ethers.parseEther('40');
+      const lowerMaximum = ethers.parseEther('60');
       const lowerDaily = ethers.parseEther('90');
       await expect(queueReleaseLimits(lowerMaximum, lowerDaily))
-        .to.emit(vault, 'LimitIncreaseCancelled')
-        .withArgs(0n, deployer.address)
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_UPDATE_LIMITS(), 0n, SUPERSEDED, ethers.ZeroAddress)
         .and.to.emit(vault, 'LimitsUpdated')
         .withArgs(lowerMaximum, lowerDaily, 1n);
       expect(await vault.maxReleaseAmount()).to.equal(lowerMaximum);
@@ -879,30 +967,35 @@ describe('CronosBridgeVault', function () {
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
     });
 
-    it('applies the lower part of a mixed change at once and queues the rest', async function () {
-      const lowerMaximum = ethers.parseEther('30');
+    it('applies the lower part of a mixed change at once and queues the rest, each nonce in one event', async function () {
+      const lowerMaximum = ethers.parseEther('60');
       const higherDaily = ethers.parseEther('400');
-      await expect(queueReleaseLimits(lowerMaximum, higherDaily))
+      const transaction = queueReleaseLimits(lowerMaximum, higherDaily);
+      await expect(transaction)
         .to.emit(vault, 'LimitsUpdated')
-        .withArgs(lowerMaximum, dailyLimit, 0n)
-        .and.to.emit(vault, 'LimitIncreaseQueued');
+        .withArgs(lowerMaximum, dailyLimit, 0n);
+      await expect(transaction)
+        .to.emit(vault, 'LimitIncreaseQueued')
+        .withArgs(lowerMaximum, higherDaily, 0n, anyValue);
       expect(await vault.maxReleaseAmount()).to.equal(lowerMaximum);
       expect(await vault.dailyReleaseLimit()).to.equal(dailyLimit);
       await increaseTime(limitDelay);
-      await vault.executeLimitIncrease(0n);
-      expect(await vault.maxReleaseAmount()).to.equal(lowerMaximum);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.emit(vault, 'LimitIncreaseExecuted')
+        .withArgs(lowerMaximum, higherDaily, 0n)
+        .and.not.to.emit(vault, 'LimitsUpdated');
       expect(await vault.dailyReleaseLimit()).to.equal(higherDaily);
     });
 
-    it('lets only the guardian cancel a queued increase', async function () {
+    it('lets only the guardian cancel a queued increase, naming the guardian', async function () {
       await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
-      await expect(vault.connect(outsider).cancelLimitIncrease())
-        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
-      await expect(vault.connect(signerOne).cancelLimitIncrease())
-        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
+      for (const caller of [outsider, signerOne, recoveryAdmin]) {
+        await expect(vault.connect(caller).cancelLimitIncrease())
+          .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
+      }
       await expect(vault.connect(guardian).cancelLimitIncrease())
-        .to.emit(vault, 'LimitIncreaseCancelled')
-        .withArgs(0n, guardian.address);
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_UPDATE_LIMITS(), 0n, GUARDIAN_REASON, guardian.address);
       await expect(vault.connect(guardian).cancelLimitIncrease())
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
       await increaseTime(limitDelay);
@@ -912,32 +1005,32 @@ describe('CronosBridgeVault', function () {
     });
 
     it('queues deposit limit increases and lets the guardian cancel them', async function () {
-      const control = await signControl({
-        action: await vault.ACTION_UPDATE_DEPOSIT_LIMITS(),
-        payloadHash: depositLimitsPayload(maxDeposit, dailyDepositLimit, ethers.parseEther('5000'))
-      });
-      await expect(
-        vault.updateDepositLimits(
-          maxDeposit,
-          dailyDepositLimit,
-          ethers.parseEther('5000'),
-          control.nonce,
-          control.expiry,
-          control.signatures
-        )
-      ).to.emit(vault, 'DepositLimitIncreaseQueued');
+      await expect(queueDepositLimits(maxDeposit, dailyDepositLimit, ethers.parseEther('5000')))
+        .to.emit(vault, 'DepositLimitIncreaseQueued');
       expect(await vault.maxLockedAmount()).to.equal(maxLocked);
       await expect(vault.connect(outsider).cancelDepositLimitIncrease())
         .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
       await expect(vault.connect(guardian).cancelDepositLimitIncrease())
-        .to.emit(vault, 'DepositLimitIncreaseCancelled')
-        .withArgs(0n, guardian.address);
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_UPDATE_DEPOSIT_LIMITS(), 0n, GUARDIAN_REASON, guardian.address);
       await increaseTime(limitDelay);
       await expect(vault.executeDepositLimitIncrease(0n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
     });
 
-    it('does not run a queued increase while paused, after the grace period or after a rotation', async function () {
+    it('reports the queue state: waiting, ready, expired', async function () {
+      expect((await vault.queuedReleaseLimits()).state).to.equal(NONE);
+      await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
+      expect((await vault.queuedReleaseLimits()).state).to.equal(WAITING);
+      await increaseTime(limitDelay);
+      expect((await vault.queuedReleaseLimits()).state).to.equal(READY);
+      await increaseTime(await vault.QUEUE_GRACE_PERIOD() + 1n);
+      expect((await vault.queuedReleaseLimits()).state).to.equal(EXPIRED);
+      await expect(vault.executeLimitIncrease(0n))
+        .to.be.revertedWithCustomError(vault, 'QueuedActionExpired');
+    });
+
+    it('does not run a queued increase while paused, and drops it when the signers change', async function () {
       await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
       await increaseTime(limitDelay);
       await vault.connect(guardian).pause();
@@ -946,22 +1039,17 @@ describe('CronosBridgeVault', function () {
       const resume = await signControl({ action: await vault.ACTION_RESUME() });
       await vault.resume(resume.nonce, resume.expiry, resume.signatures);
 
-      await increaseTime(await vault.QUEUE_GRACE_PERIOD() + 1n);
-      await expect(vault.executeLimitIncrease(0n))
-        .to.be.revertedWithCustomError(vault, 'QueuedActionExpired');
-
       await queueReleaseLimits(ethers.parseEther('120'), ethers.parseEther('300'));
-      const newSigners = [replacementOne.address, replacementTwo.address, replacementThree.address];
-      const rotation = await signControl({
-        action: await vault.ACTION_ROTATE_SIGNERS(),
-        payloadHash: ethers.keccak256(
-          ethers.AbiCoder.defaultAbiCoder().encode(['address[3]'], [newSigners])
-        )
-      });
-      await vault.rotateSigners(newSigners, rotation.nonce, rotation.expiry, rotation.signatures);
+      await queueRotation([replacementOne.address, replacementTwo.address, replacementThree.address]);
       await increaseTime(limitDelay);
+      await expect(vault.executeSignerRotation(3n))
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_UPDATE_LIMITS(), 2n, SIGNER_SET_CHANGED, ethers.ZeroAddress);
+      const queued = await vault.queuedReleaseLimits();
+      expect(queued.state).to.equal(NONE);
+      expect(queued.executableAt).to.equal(0n);
       await expect(vault.executeLimitIncrease(2n))
-        .to.be.revertedWithCustomError(vault, 'QueuedActionStale');
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
       expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
     });
 
@@ -972,57 +1060,136 @@ describe('CronosBridgeVault', function () {
       expect(await vault.guardian()).to.equal(guardian.address);
       await expect(vault.executeGuardianChange(0n))
         .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
-      // The current guardian can still act, including while paused.
+      // The current guardian can still act; execution also works while paused.
       await vault.connect(guardian).pause();
       await increaseTime(limitDelay);
       await expect(vault.connect(user).executeGuardianChange(0n))
-        .to.emit(vault, 'GuardianChanged')
+        .to.emit(vault, 'GuardianChangeExecuted')
         .withArgs(guardian.address, outsider.address, 0n);
       expect(await vault.guardian()).to.equal(outsider.address);
     });
 
-    it('lets the quorum withdraw a queued guardian change by queuing the current guardian', async function () {
+    it('lets the quorum withdraw a queued guardian change by approving the current guardian', async function () {
       await queueGuardian(outsider.address);
-      await expect(queueGuardian(guardian.address))
-        .to.emit(vault, 'GuardianChangeCancelled')
-        .withArgs(0n, deployer.address)
-        .and.not.to.emit(vault, 'GuardianChangeQueued');
+      const transaction = queueGuardian(guardian.address);
+      await expect(transaction)
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_CHANGE_GUARDIAN(), 0n, SUPERSEDED, ethers.ZeroAddress);
+      await expect(transaction)
+        .to.emit(vault, 'GuardianChangeWithdrawn')
+        .withArgs(1n);
       await increaseTime(limitDelay);
       await expect(vault.executeGuardianChange(0n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
       expect(await vault.guardian()).to.equal(guardian.address);
     });
 
+    it('delays a signer rotation; the guardian can cancel it and a later approval replaces it', async function () {
+      const first = [replacementOne.address, replacementTwo.address, replacementThree.address];
+      const second = [signerOne.address, signerTwo.address, replacementThree.address];
+      await queueRotation(first);
+      await expect(queueRotation(second))
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_ROTATE_SIGNERS(), 0n, SUPERSEDED, ethers.ZeroAddress);
+      const queued = await vault.queuedSignerRotation();
+      expect(queued.newSigners).to.deep.equal(second);
+      expect(queued.queuedNonce).to.equal(1n);
+      expect(queued.state).to.equal(WAITING);
+
+      for (const caller of [outsider, signerOne, recoveryAdmin]) {
+        await expect(vault.connect(caller).cancelSignerRotation())
+          .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
+      }
+      await expect(vault.connect(guardian).cancelSignerRotation())
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.ACTION_ROTATE_SIGNERS(), 1n, GUARDIAN_REASON, guardian.address);
+      await increaseTime(limitDelay);
+      await expect(vault.executeSignerRotation(1n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      expect(await vault.signerSetVersion()).to.equal(1n);
+    });
+
+    it('refuses a queued rotation whose set came to include the guardian', async function () {
+      await queueRotation([replacementOne.address, replacementTwo.address, replacementThree.address]);
+      await queueGuardian(replacementTwo.address);
+      await increaseTime(limitDelay);
+      await vault.executeGuardianChange(1n);
+      await expect(vault.executeSignerRotation(0n))
+        .to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
+    });
+
     it('leaves the honest guardian the whole delay to stop two stolen keys', async function () {
       const big = ethers.parseEther('150');
       await queueGuardian(outsider.address);
       await queueReleaseLimits(big, big);
+      await queueRotation([user.address, signerTwo.address, replacementThree.address]);
 
-      // The guardian sees both queued actions, cancels the increase and pauses.
+      // The guardian sees the queued actions, cancels what it can and pauses.
       await vault.connect(guardian).cancelLimitIncrease();
+      await vault.connect(guardian).cancelSignerRotation();
       await vault.connect(guardian).pause();
       await increaseTime(limitDelay);
       await vault.executeGuardianChange(0n);
-      // Even if the stolen keys resume the vault, nothing is left to execute.
+      // Even if the stolen keys resume the vault, nothing else is left to execute.
       const resume = await signControl({ action: await vault.ACTION_RESUME() });
       await vault.resume(resume.nonce, resume.expiry, resume.signatures);
       await expect(vault.executeLimitIncrease(1n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
+      await expect(vault.executeSignerRotation(2n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
       expect(await vault.maxReleaseAmount()).to.equal(maxRelease);
-      expect(await vault.dailyReleaseLimit()).to.equal(dailyLimit);
+      expect(await vault.signerSetVersion()).to.equal(1n);
+    });
+
+    describe('separation of guardian, signers and recovery admin', function () {
+      it('refuses the recovery admin as guardian at deployment and in a guardian change', async function () {
+        const Vault = await ethers.getContractFactory('CronosBridgeVault');
+        await expect(
+          Vault.deploy(
+            await token.getAddress(),
+            routeId,
+            [signerOne.address, signerTwo.address, signerThree.address],
+            recoveryAdmin.address,
+            maxRelease,
+            dailyLimit,
+            maxDeposit,
+            dailyDepositLimit,
+            maxLocked,
+            false,
+            [limitDelay, recoveryAdmin.address, recoveryDelay]
+          )
+        ).to.be.revertedWithCustomError(vault, 'GuardianIsRecoveryAdmin');
+        await expect(queueGuardian(recoveryAdmin.address))
+          .to.be.revertedWithCustomError(vault, 'GuardianIsRecoveryAdmin');
+      });
+
+      it('refuses the recovery admin as a signer in a rotation', async function () {
+        await expect(
+          queueRotation([recoveryAdmin.address, replacementTwo.address, replacementThree.address])
+        ).to.be.revertedWithCustomError(vault, 'RecoveryAdminIsSigner');
+        expect(await vault.isSigner(recoveryAdmin.address)).to.equal(false);
+        expect(await vault.governanceNonce()).to.equal(0n);
+      });
     });
   });
 
   describe('recovery of lost signer keys', function () {
+    const GUARDIAN_REASON = 0;
+    const SUPERSEDED = 1;
+    const SIGNER_SET_CHANGED = 2;
     const recoverySigners = () => [
       replacementOne.address,
       replacementTwo.address,
       replacementThree.address
     ];
 
-    function signersPayload(list) {
+    function propose(set = recoverySigners(), newGuardian = spareGuardian.address) {
+      return vault.connect(recoveryAdmin).proposeRecoveryRotation(set, newGuardian);
+    }
+
+    function proposalPayload(proposalId) {
       return ethers.keccak256(
-        ethers.AbiCoder.defaultAbiCoder().encode(['address[3]'], [list])
+        ethers.AbiCoder.defaultAbiCoder().encode(['uint256'], [proposalId])
       );
     }
 
@@ -1044,53 +1211,60 @@ describe('CronosBridgeVault', function () {
           false,
           [delays[0], admin, delays[1]]
         );
-      for (const admin of [ethers.ZeroAddress, deadAddress, signerOne.address]) {
+      for (const admin of [ethers.ZeroAddress, deadAddress]) {
         await expect(deployWith(admin))
           .to.be.revertedWithCustomError(vault, 'InvalidAddress');
       }
+      await expect(deployWith(signerOne.address))
+        .to.be.revertedWithCustomError(vault, 'RecoveryAdminIsSigner');
+      await expect(deployWith(guardian.address))
+        .to.be.revertedWithCustomError(vault, 'GuardianIsRecoveryAdmin');
       await expect(deployWith(recoveryAdmin.address, [limitDelay, limitDelay - 1n]))
         .to.be.revertedWithCustomError(vault, 'InvalidDelay');
     });
 
-    it('lets only the recovery admin propose, with a valid set', async function () {
+    it('lets only the recovery admin propose, with a valid and separated set', async function () {
       for (const caller of [outsider, signerOne, guardian]) {
-        await expect(vault.connect(caller).proposeRecoveryRotation(recoverySigners()))
+        await expect(vault.connect(caller).proposeRecoveryRotation(recoverySigners(), spareGuardian.address))
           .to.be.revertedWithCustomError(vault, 'UnauthorizedRecoveryAdmin');
       }
-      await expect(
-        vault.connect(recoveryAdmin).proposeRecoveryRotation([
-          replacementOne.address, replacementOne.address, replacementThree.address
-        ])
-      ).to.be.revertedWithCustomError(vault, 'InvalidSignerSet');
-      await expect(
-        vault.connect(recoveryAdmin).proposeRecoveryRotation([
-          replacementOne.address, guardian.address, replacementThree.address
-        ])
-      ).to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
+      await expect(propose([replacementOne.address, replacementOne.address, replacementThree.address]))
+        .to.be.revertedWithCustomError(vault, 'InvalidSignerSet');
+      await expect(propose(recoverySigners(), replacementTwo.address))
+        .to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
+      await expect(propose(recoverySigners(), recoveryAdmin.address))
+        .to.be.revertedWithCustomError(vault, 'GuardianIsRecoveryAdmin');
+      await expect(propose([recoveryAdmin.address, replacementTwo.address, replacementThree.address]))
+        .to.be.revertedWithCustomError(vault, 'RecoveryAdminIsSigner');
+      await expect(propose(recoverySigners(), ethers.ZeroAddress))
+        .to.be.revertedWithCustomError(vault, 'InvalidAddress');
     });
 
-    it('rotates the signers after the delay, even while paused', async function () {
+    it('replaces the signers and the guardian after the delay, even while paused', async function () {
       const proposedAt = (await latestTimestamp()) + 1n;
       await nextTimestamp(proposedAt);
-      await expect(vault.connect(recoveryAdmin).proposeRecoveryRotation(recoverySigners()))
+      await expect(propose())
         .to.emit(vault, 'RecoveryRotationProposed')
-        .withArgs(...recoverySigners(), 1n, proposedAt + recoveryDelay);
+        .withArgs(1n, ...recoverySigners(), spareGuardian.address, proposedAt + recoveryDelay);
       const queued = await vault.queuedRecovery();
+      expect(queued.proposalId).to.equal(1n);
       expect(queued.newSigners).to.deep.equal(recoverySigners());
-      expect(queued.executableAt).to.equal(proposedAt + recoveryDelay);
+      expect(queued.newGuardian).to.equal(spareGuardian.address);
+      expect(queued.state).to.equal(1n);
 
       await vault.connect(guardian).pause();
       await increaseTime(recoveryDelay - 10n);
-      await expect(vault.executeRecoveryRotation())
+      await expect(vault.executeRecoveryRotation(1n))
         .to.be.revertedWithCustomError(vault, 'QueueDelayNotElapsed');
       await increaseTime(10n);
-      await expect(vault.connect(outsider).executeRecoveryRotation())
-        .to.emit(vault, 'SignersRotated')
-        .withArgs(2n, ...recoverySigners(), 0n)
-        .and.to.emit(vault, 'RecoveryRotationExecuted')
-        .withArgs(2n);
+      await expect(vault.executeRecoveryRotation(2n))
+        .to.be.revertedWithCustomError(vault, 'QueuedNonceMismatch');
+      await expect(vault.connect(outsider).executeRecoveryRotation(1n))
+        .to.emit(vault, 'RecoveryRotationExecuted')
+        .withArgs(1n, 2n, ...recoverySigners(), spareGuardian.address);
       expect(await vault.signerSetVersion()).to.equal(2n);
       expect(await vault.governanceNonce()).to.equal(0n);
+      expect(await vault.guardian()).to.equal(spareGuardian.address);
       expect(await vault.isSigner(signerOne.address)).to.equal(false);
       expect((await vault.queuedRecovery()).executableAt).to.equal(0n);
 
@@ -1113,84 +1287,118 @@ describe('CronosBridgeVault', function () {
         signers: [replacementTwo, replacementThree]
       });
       await vault.release(sourceBurnId, recipient.address, amount, 2, fresh.expiry, fresh.signatures);
+      await expect(vault.connect(guardian).pause())
+        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
     });
 
-    it('lets the guardian cancel a proposal', async function () {
-      await vault.connect(recoveryAdmin).proposeRecoveryRotation(recoverySigners());
+    it('lets a hostile guardian cancel at most once per two recovery delays', async function () {
+      // Two keys lost and a hostile guardian keeping the vault paused.
+      await vault.connect(guardian).pause();
+      await propose();
+      await increaseTime(recoveryDelay - 10n);
+      const cancelledAt = (await latestTimestamp()) + 1n;
+      await nextTimestamp(cancelledAt);
+      await expect(vault.connect(guardian).cancelRecoveryRotation())
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.RECOVERY_ROTATION(), 1n, GUARDIAN_REASON, guardian.address);
+      expect(await vault.guardianRecoveryCancelAvailableAt())
+        .to.equal(cancelledAt + 2n * recoveryDelay);
+
+      await propose();
+      await increaseTime(recoveryDelay - 10n);
+      await expect(vault.connect(guardian).cancelRecoveryRotation())
+        .to.be.revertedWithCustomError(vault, 'GuardianCancelLimitReached');
+      await increaseTime(10n);
+      await vault.executeRecoveryRotation(2n);
+      expect(await vault.guardian()).to.equal(spareGuardian.address);
+      expect(await vault.isSigner(replacementOne.address)).to.equal(true);
+    });
+
+    it('lets the guardian cancel again once the window has passed', async function () {
+      await propose();
+      await vault.connect(guardian).cancelRecoveryRotation();
+      await increaseTime(2n * recoveryDelay);
+      await propose();
+      await expect(vault.connect(guardian).cancelRecoveryRotation())
+        .to.emit(vault, 'QueuedActionCancelled');
       await expect(vault.connect(outsider).cancelRecoveryRotation())
         .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
-      await expect(vault.connect(recoveryAdmin).cancelRecoveryRotation())
-        .to.be.revertedWithCustomError(vault, 'UnauthorizedGuardian');
-      await expect(vault.connect(guardian).cancelRecoveryRotation())
-        .to.emit(vault, 'RecoveryRotationCancelled')
-        .withArgs(guardian.address);
-      await increaseTime(recoveryDelay);
-      await expect(vault.executeRecoveryRotation())
-        .to.be.revertedWithCustomError(vault, 'NothingQueued');
     });
 
-    it('lets the current quorum veto the proposed set', async function () {
-      await expect(vault.vetoRecoveryRotation(0n, await deadline(), []))
+    it('lets the current quorum veto a given proposal', async function () {
+      await expect(vault.vetoRecoveryRotation(1n, 0n, await deadline(), []))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
-      await vault.connect(recoveryAdmin).proposeRecoveryRotation(recoverySigners());
+      await propose();
       const action = await vault.ACTION_CANCEL_RECOVERY();
       expect(action).to.equal(ethers.id('CANCEL_RECOVERY'));
 
-      const wrongSet = await signControl({
-        action,
-        payloadHash: signersPayload([
-          replacementOne.address, replacementTwo.address, outsider.address
-        ])
-      });
+      const otherProposal = await signControl({ action, payloadHash: proposalPayload(2n) });
       await expect(
-        vault.vetoRecoveryRotation(wrongSet.nonce, wrongSet.expiry, wrongSet.signatures)
+        vault.vetoRecoveryRotation(2n, otherProposal.nonce, otherProposal.expiry, otherProposal.signatures)
+      ).to.be.revertedWithCustomError(vault, 'QueuedNonceMismatch');
+      await expect(
+        vault.vetoRecoveryRotation(1n, otherProposal.nonce, otherProposal.expiry, otherProposal.signatures)
       ).to.be.revertedWithCustomError(vault, 'UnauthorizedSigner');
 
-      const veto = await signControl({ action, payloadHash: signersPayload(recoverySigners()) });
-      await expect(vault.vetoRecoveryRotation(veto.nonce, veto.expiry, veto.signatures))
-        .to.emit(vault, 'RecoveryRotationCancelled')
-        .withArgs(deployer.address);
+      const veto = await signControl({ action, payloadHash: proposalPayload(1n) });
+      await expect(vault.vetoRecoveryRotation(1n, veto.nonce, veto.expiry, veto.signatures))
+        .to.emit(vault, 'RecoveryRotationVetoed')
+        .withArgs(1n, 0n);
       expect(await vault.governanceNonce()).to.equal(1n);
       await increaseTime(recoveryDelay);
-      await expect(vault.executeRecoveryRotation())
+      await expect(vault.executeRecoveryRotation(1n))
         .to.be.revertedWithCustomError(vault, 'NothingQueued');
     });
 
-    it('voids a proposal once the quorum rotates, and after the grace period', async function () {
-      await vault.connect(recoveryAdmin).proposeRecoveryRotation(recoverySigners());
+    it('replaces an earlier proposal and drops it when the signers change', async function () {
+      await propose();
+      await expect(propose())
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.RECOVERY_ROTATION(), 1n, SUPERSEDED, ethers.ZeroAddress);
+      expect((await vault.queuedRecovery()).proposalId).to.equal(2n);
+
       const rotated = [signerOne.address, signerTwo.address, outsider.address];
       const rotation = await signControl({
         action: await vault.ACTION_ROTATE_SIGNERS(),
         payloadHash: signersPayload(rotated)
       });
       await vault.rotateSigners(rotated, rotation.nonce, rotation.expiry, rotation.signatures);
+      // The queued rotation does not touch the proposal until it executes.
+      expect((await vault.queuedRecovery()).state).to.equal(1n);
+      await increaseTime(limitDelay);
+      await expect(vault.executeSignerRotation(0n))
+        .to.emit(vault, 'QueuedActionCancelled')
+        .withArgs(await vault.RECOVERY_ROTATION(), 2n, SIGNER_SET_CHANGED, ethers.ZeroAddress);
+      const queued = await vault.queuedRecovery();
+      expect(queued.state).to.equal(0n);
+      expect(queued.executableAt).to.equal(0n);
       await increaseTime(recoveryDelay);
-      await expect(vault.executeRecoveryRotation())
-        .to.be.revertedWithCustomError(vault, 'QueuedActionStale');
-
-      await vault.connect(recoveryAdmin).proposeRecoveryRotation(recoverySigners());
-      await increaseTime(recoveryDelay + await vault.QUEUE_GRACE_PERIOD() + 1n);
-      await expect(vault.executeRecoveryRotation())
-        .to.be.revertedWithCustomError(vault, 'QueuedActionExpired');
+      await expect(vault.executeRecoveryRotation(2n))
+        .to.be.revertedWithCustomError(vault, 'NothingQueued');
     });
 
-    it('refuses to execute if the guardian became one of the proposed signers', async function () {
-      await vault.connect(recoveryAdmin).proposeRecoveryRotation(recoverySigners());
-      const control = await signControl({
-        action: await vault.ACTION_CHANGE_GUARDIAN(),
-        payloadHash: guardianPayload(replacementTwo.address)
+    it('a stolen quorum cannot void a recovery before the guardian reacts', async function () {
+      await propose();
+      const rotated = [outsider.address, signerTwo.address, signerThree.address];
+      const rotation = await signControl({
+        action: await vault.ACTION_ROTATE_SIGNERS(),
+        payloadHash: signersPayload(rotated)
       });
-      await vault.changeGuardian(
-        replacementTwo.address,
-        control.nonce,
-        control.expiry,
-        control.signatures
-      );
-      await increaseTime(limitDelay);
-      await vault.executeGuardianChange(0n);
+      await vault.rotateSigners(rotated, rotation.nonce, rotation.expiry, rotation.signatures);
+      expect(await vault.isSigner(signerOne.address)).to.equal(true);
+      await vault.connect(guardian).cancelSignerRotation();
       await increaseTime(recoveryDelay);
-      await expect(vault.executeRecoveryRotation())
-        .to.be.revertedWithCustomError(vault, 'GuardianIsSigner');
+      await vault.executeRecoveryRotation(1n);
+      expect(await vault.isSigner(replacementOne.address)).to.equal(true);
+      expect(await vault.isSigner(outsider.address)).to.equal(false);
+    });
+
+    it('expires a proposal after the grace period', async function () {
+      await propose();
+      await increaseTime(recoveryDelay + await vault.QUEUE_GRACE_PERIOD() + 1n);
+      expect((await vault.queuedRecovery()).state).to.equal(3n);
+      await expect(vault.executeRecoveryRotation(1n))
+        .to.be.revertedWithCustomError(vault, 'QueuedActionExpired');
     });
   });
 
@@ -1352,7 +1560,7 @@ describe('CronosBridgeVault', function () {
 
       await increaseTime(limitDelay);
       await expect(vault.connect(outsider).executeDepositLimitIncrease(0n))
-        .to.emit(vault, 'DepositLimitsUpdated')
+        .to.emit(vault, 'DepositLimitIncreaseExecuted')
         .withArgs(newMaximum, newDaily, newLocked, 0n);
 
       expect(await vault.maxDepositAmount()).to.equal(newMaximum);
@@ -1489,16 +1697,11 @@ describe('CronosBridgeVault', function () {
     it('rejects approvals from a rotated-out signer set', async function () {
       const action = await vault.ACTION_UPDATE_DEPOSIT_LIMITS();
       const payloadHash = depositLimitsPayload(newMaximum, newDaily, newLocked);
-      const staleApproval = await signControl({ action, payloadHash, nonce: 1n, version: 1n });
-
-      const newSigners = [replacementOne.address, replacementTwo.address, replacementThree.address];
-      const rotation = await signControl({
-        action: await vault.ACTION_ROTATE_SIGNERS(),
-        payloadHash: ethers.keccak256(
-          ethers.AbiCoder.defaultAbiCoder().encode(['address[3]'], [newSigners])
-        )
+      const staleApproval = await signControl({
+        action, payloadHash, nonce: 1n, version: 1n, expires: await deadline(limitDelay * 2n)
       });
-      await vault.rotateSigners(newSigners, rotation.nonce, rotation.expiry, rotation.signatures);
+
+      await rotateNow([replacementOne.address, replacementTwo.address, replacementThree.address]);
 
       await expect(
         vault.updateDepositLimits(
@@ -1524,7 +1727,7 @@ describe('CronosBridgeVault', function () {
         freshApproval.expiry,
         freshApproval.signatures
       );
-      expect((await vault.queuedDepositLimits()).maxLockedAmount).to.equal(newLocked);
+      expect((await vault.queuedDepositLimits()).newMaxLockedAmount).to.equal(newLocked);
       expect(await vault.governanceNonce()).to.equal(2n);
     });
 
@@ -1925,8 +2128,8 @@ describe('CronosBridgeVault', function () {
           next.signatures
         );
         const queued = await vault.queuedReleaseLimits();
-        expect(queued.maxReleaseAmount).to.equal(newMaximum);
-        expect(queued.governanceNonce).to.equal(1n);
+        expect(queued.newMaxReleaseAmount).to.equal(newMaximum);
+        expect(queued.queuedNonce).to.equal(1n);
         expect(await vault.governanceNonce()).to.equal(2n);
       });
     });

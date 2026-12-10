@@ -272,7 +272,7 @@ contract VaultSignatureAttackTest is VaultAttackFixture {
         uint256 keptB = dropped == 3 ? 2 : 3;
         uint256 newcomer = 4 + (keptSeed % 3);
         address[3] memory rotated = [vm.addr(keptA), vm.addr(keptB), vm.addr(newcomer)];
-        uint256 maximum = _bound(limitSeed, 1, 10_000);
+        uint256 maximum = _bound(limitSeed, 10_000, 100_000);
         bytes32 limitsPayload = keccak256(abi.encode(maximum, uint256(100_000)));
 
         // Pre-signed under signer set 1: a limit change for nonce 1 and a release.
@@ -284,6 +284,9 @@ contract VaultSignatureAttackTest is VaultAttackFixture {
             vault, vault.ACTION_ROTATE_SIGNERS(), keccak256(abi.encode(rotated)), 0
         ));
         vault.rotateSigners(rotated, 0, FAR_DEADLINE, rotation);
+        require(vault.signerSetVersion() == 1, "rotation queued, not applied");
+        vm.warp(START + 1 hours);
+        vault.executeSignerRotation(0);
         require(vault.signerSetVersion() == 2 && vault.governanceNonce() == 1, "rotation applied");
         require(!vault.isSigner(vm.addr(dropped)) && vault.isSigner(vm.addr(newcomer)), "signer flags");
 
@@ -309,7 +312,12 @@ contract VaultSignatureAttackTest is VaultAttackFixture {
         // Fresh approvals from the new set work.
         bytes[] memory fresh = _sign2(keptB, newcomer, _controlDigest(vault, vault.ACTION_UPDATE_LIMITS(), limitsPayload, 1));
         vault.updateLimits(maximum, 100_000, 1, FAR_DEADLINE, fresh);
-        require(vault.maxReleaseAmount() == maximum && vault.governanceNonce() == 2, "fresh control");
+        (uint256 queuedMaximum, , uint256 queuedNonce, , ) = vault.queuedReleaseLimits();
+        require(
+            vault.governanceNonce() == 2 &&
+                (vault.maxReleaseAmount() == maximum || (queuedMaximum == maximum && queuedNonce == 1)),
+            "fresh control"
+        );
     }
 
     /// Two vaults with the same signers, nonce and parameters: an approval for
@@ -380,6 +388,8 @@ contract VaultRecoveryTest is VaultAttackFixture {
         token.mint(address(vault), LIQUIDITY);
     }
 
+    address internal constant NEW_GUARDIAN = address(0x6A0F);
+
     function _newSigners() internal returns (address[3] memory) {
         return [vm.addr(4), vm.addr(5), vm.addr(6)];
     }
@@ -389,14 +399,15 @@ contract VaultRecoveryTest is VaultAttackFixture {
         uint256 wait = _bound(waitSeed, 0, 2 * RECOVERY_DELAY);
         address[3] memory newSigners = _newSigners();
         vm.prank(RECOVERY_ADMIN);
-        vault.proposeRecoveryRotation(newSigners);
+        vault.proposeRecoveryRotation(newSigners, NEW_GUARDIAN);
 
         vm.warp(START + wait);
         bool inside = wait >= RECOVERY_DELAY && wait <= RECOVERY_DELAY + vault.QUEUE_GRACE_PERIOD();
-        (bool ok, bytes4 err) = _try(address(vault), abi.encodeCall(vault.executeRecoveryRotation, ()));
+        (bool ok, bytes4 err) = _try(address(vault), abi.encodeCall(vault.executeRecoveryRotation, (1)));
         require(ok == inside, "execution window");
         if (ok) {
             require(vault.signerSetVersion() == 2 && vault.isSigner(newSigners[0]), "rotated");
+            require(vault.guardian() == NEW_GUARDIAN, "guardian replaced");
             require(!vault.isSigner(vm.addr(1)) && vault.governanceNonce() == 0, "old set retired, nonce kept");
         } else {
             require(
@@ -418,7 +429,7 @@ contract VaultRecoveryTest is VaultAttackFixture {
         selfSigned[0] = _sign(0x7EC0, _releaseDigest(vault, burn, RECIPIENT, amount));
         selfSigned[1] = selfSigned[0];
 
-        bytes[9] memory calls = [
+        bytes[12] memory calls = [
             _releaseCall(vault, burn, RECIPIENT, amount, none),
             _releaseCall(vault, burn, RECIPIENT, amount, selfSigned),
             abi.encodeCall(vault.pause, ()),
@@ -427,7 +438,10 @@ contract VaultRecoveryTest is VaultAttackFixture {
             abi.encodeCall(vault.changeGuardian, (RECOVERY_ADMIN, 0, FAR_DEADLINE, none)),
             abi.encodeCall(vault.rescueForeignToken, (IERC20(address(0xF0)), RECOVERY_ADMIN, amount, 0, FAR_DEADLINE, none)),
             abi.encodeCall(vault.cancelLimitIncrease, ()),
-            abi.encodeCall(vault.executeLimitIncrease, (0))
+            abi.encodeCall(vault.executeLimitIncrease, (0)),
+            abi.encodeCall(vault.rotateSigners, (_newSigners(), 0, FAR_DEADLINE, none)),
+            abi.encodeCall(vault.cancelSignerRotation, ()),
+            abi.encodeCall(vault.vetoRecoveryRotation, (1, 0, FAR_DEADLINE, none))
         ];
         for (uint256 i; i < calls.length; ++i) {
             (bool ok, ) = _tryAs(RECOVERY_ADMIN, address(vault), calls[i]);
@@ -443,7 +457,7 @@ contract VaultRecoveryTest is VaultAttackFixture {
     function testFuzz_recoveryCanBeStopped(uint8 howSeed) public {
         address[3] memory newSigners = _newSigners();
         vm.prank(RECOVERY_ADMIN);
-        vault.proposeRecoveryRotation(newSigners);
+        vault.proposeRecoveryRotation(newSigners, NEW_GUARDIAN);
         uint256 how = howSeed % 3;
         bytes4 expected;
         if (how == 0) {
@@ -451,9 +465,9 @@ contract VaultRecoveryTest is VaultAttackFixture {
             vault.cancelRecoveryRotation();
             expected = CronosBridgeVault.NothingQueued.selector;
         } else if (how == 1) {
-            bytes32 payload = keccak256(abi.encode(newSigners));
+            bytes32 payload = keccak256(abi.encode(uint256(1)));
             vault.vetoRecoveryRotation(
-                0, FAR_DEADLINE, _sign2(1, 3, _controlDigest(vault, vault.ACTION_CANCEL_RECOVERY(), payload, 0))
+                1, 0, FAR_DEADLINE, _sign2(1, 3, _controlDigest(vault, vault.ACTION_CANCEL_RECOVERY(), payload, 0))
             );
             expected = CronosBridgeVault.NothingQueued.selector;
         } else {
@@ -464,10 +478,12 @@ contract VaultRecoveryTest is VaultAttackFixture {
                 FAR_DEADLINE,
                 _sign2(1, 2, _controlDigest(vault, vault.ACTION_ROTATE_SIGNERS(), keccak256(abi.encode(rotated)), 0))
             );
-            expected = CronosBridgeVault.QueuedActionStale.selector;
+            vm.warp(START + 1 hours);
+            vault.executeSignerRotation(0);
+            expected = CronosBridgeVault.NothingQueued.selector;
         }
         vm.warp(START + RECOVERY_DELAY);
-        (bool ok, bytes4 err) = _try(address(vault), abi.encodeCall(vault.executeRecoveryRotation, ()));
+        (bool ok, bytes4 err) = _try(address(vault), abi.encodeCall(vault.executeRecoveryRotation, (1)));
         require(!ok && err == expected, "stopped proposal executed");
         require(!vault.isSigner(newSigners[0]), "recovery signers configured");
     }

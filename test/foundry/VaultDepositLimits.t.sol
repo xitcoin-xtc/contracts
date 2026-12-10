@@ -91,8 +91,8 @@ abstract contract VaultSigning {
             keccak256("synthetic-route"),
             signers,
             address(0x4444),
-            1_000,
-            5_000,
+            100_000,
+            500_000,
             maximum,
             daily,
             locked,
@@ -207,7 +207,7 @@ contract VaultDepositLimitsFuzzTest is VaultSigning {
 
     /// An increase is queued, not applied, and runs only after the delay.
     function _executeIfQueued(bool increase) internal {
-        (, , , , , uint256 executableAt) = vault.queuedDepositLimits();
+        (, , , , uint256 executableAt, ) = vault.queuedDepositLimits();
         require((executableAt != 0) == increase, "only increases are queued");
         require(
             vault.maxDepositAmount() <= MAX_DEPOSIT &&
