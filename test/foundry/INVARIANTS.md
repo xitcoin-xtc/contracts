@@ -59,7 +59,7 @@ call back into the vault or escrow. `RescueDoubleEntryTest` checks that a
 token address sharing XTC's balance ledger cannot be rescued.
 `VaultRecoveryTest` checks that a recovery rotation runs only inside its
 window and replaces the guardian, can be cancelled by the guardian or the
-quorum, is removed by an executed quorum rotation, and that the recovery admin
+quorum, enforces the mainnet minimum delays, is removed by an executed quorum rotation, and that the recovery admin
 has no other power.
 
 ## Outside what these tests can show

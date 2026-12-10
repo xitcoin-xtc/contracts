@@ -19,12 +19,18 @@ fixes:
   `limitIncreaseDelay` (constructor value, at least 24 hours in production)
   and executed by anyone afterwards; decreases, `resume` and rescue stay
   immediate; the guardian can cancel a queued limit increase or rotation but
-  not its own replacement;
+  not its own replacement; the recovery admin can cancel all three kinds,
+  including a guardian change (cancel-only); a new guardian starts with no
+  pending increase or rotation;
+- on Cronos mainnet the constructor enforces `limitIncreaseDelay >= 3 days`
+  and `recoveryDelay >= 7 days`, so that the recovery admin's own 48-hour
+  timelock delay is shorter than both;
 - the immutable `recoveryAdmin` (the XTC timelock) can propose a new signer
   set and guardian that become executable after `recoveryDelay` (30 days in
   production); the current quorum can veto it, the guardian can cancel at
-  most one proposal per `2 * recoveryDelay`, and the recovery admin has no
-  other power;
+  most one proposal per `2 * recoveryDelay` (reset when the guardian
+  changes), and the recovery admin has no other power beyond cancelling
+  queued actions;
 - the guardian, the signers and the recovery admin are always distinct;
 - `maxDepositAmount <= maxReleaseAmount`, and an unsettled deposit is
   refunded with an ordinary release under `refundBurnId(depositId)`;
@@ -33,7 +39,10 @@ fixes:
 
 Stolen keys are contained, not prevented. A compromised quorum can no longer
 raise limits, replace the guardian or rotate the signers in the same block as
-a release: the guardian has the whole delay to cancel and pause. It can still
+a release: the guardian and the recovery admin have the whole delay to
+cancel, and the guardian can pause. Replacing the guardian first does not
+help: the recovery admin can cancel the change, and any increase restarts a
+full delay under the new guardian. It can still
 resume after a pause (not delayed, for availability), veto a recovery and
 release up to the limits in force each day. Recovery covers lost keys. The
 pause deliberately stops deposits and releases together (see
