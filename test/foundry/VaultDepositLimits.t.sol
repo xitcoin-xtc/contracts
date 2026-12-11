@@ -91,12 +91,13 @@ abstract contract VaultSigning {
             keccak256("synthetic-route"),
             signers,
             address(0x4444),
-            1_000,
-            5_000,
+            100_000,
+            500_000,
             maximum,
             daily,
             locked,
-            false
+            false,
+            CronosBridgeVault.GovernanceConfig(1 hours, address(0x7EC0), 30 days)
         );
     }
 }
@@ -204,6 +205,24 @@ contract VaultDepositLimitsFuzzTest is VaultSigning {
         _newVault(token, maximum, daily, locked);
     }
 
+    /// An increase is queued, not applied, and runs only after the delay.
+    function _executeIfQueued(bool increase) internal {
+        (, , , , uint256 executableAt, ) = vault.queuedDepositLimits();
+        require((executableAt != 0) == increase, "only increases are queued");
+        require(
+            vault.maxDepositAmount() <= MAX_DEPOSIT &&
+                vault.dailyDepositLimit() <= DAILY_DEPOSIT &&
+                vault.maxLockedAmount() <= MAX_LOCKED,
+            "no immediate increase"
+        );
+        if (!increase) return;
+        (bool ok, bytes memory reason) =
+            address(vault).call(abi.encodeCall(vault.executeDepositLimitIncrease, (0)));
+        require(!ok && bytes4(reason) == CronosBridgeVault.QueueDelayNotElapsed.selector, "early");
+        vm.warp(executableAt);
+        vault.executeDepositLimitIncrease(0);
+    }
+
     /// The control action binds all three values, consumes exactly one nonce
     /// on success and cannot be replayed.
     function testFuzz_depositLimitUpdateBindsPayloadAndNonce(
@@ -240,6 +259,7 @@ contract VaultDepositLimitsFuzzTest is VaultSigning {
 
         vault.updateDepositLimits(maximum, daily, locked, 0, SIGNATURE_DEADLINE, sigs);
         require(vault.governanceNonce() == 1, "nonce consumed once");
+        _executeIfQueued(maximum > MAX_DEPOSIT || daily > DAILY_DEPOSIT || locked > MAX_LOCKED);
         require(
             vault.maxDepositAmount() == maximum &&
                 vault.dailyDepositLimit() == daily &&
@@ -292,6 +312,8 @@ contract VaultDepositHandler is VaultSigning {
     uint256 public ghostControlCount;
     uint256 public releaseCount;
     uint256 public loweredBelowUsageDay = type(uint256).max;
+    bool public raisedWithoutDelay;
+    uint256 public queuedAt;
 
     bool public acceptedOverPerDepositMaximum;
     bool public acceptedOverDailyLimit;
@@ -367,11 +389,28 @@ contract VaultDepositHandler is VaultSigning {
             _depositLimitsPayload(maximum, daily, locked),
             nonce
         );
+        uint256 maxBefore = vault.maxDepositAmount();
+        uint256 dailyBefore = vault.dailyDepositLimit();
+        uint256 lockedBefore = vault.maxLockedAmount();
         vault.updateDepositLimits(maximum, daily, locked, nonce, SIGNATURE_DEADLINE, sigs);
         ++ghostControlCount;
+        if (
+            vault.maxDepositAmount() > maxBefore ||
+            vault.dailyDepositLimit() > dailyBefore ||
+            vault.maxLockedAmount() > lockedBefore
+        ) raisedWithoutDelay = true;
+        queuedAt = currentTime;
         if (vault.depositDay() == currentDay() && vault.depositedToday() > daily) {
             loweredBelowUsageDay = currentDay();
         }
+    }
+
+    function executeDepositLimitIncrease() external {
+        vm.warp(currentTime);
+        (, , , uint256 queuedNonce, , ) = vault.queuedDepositLimits();
+        try vault.executeDepositLimitIncrease(queuedNonce) {
+            if (currentTime < queuedAt + vault.limitIncreaseDelay()) raisedWithoutDelay = true;
+        } catch {}
     }
 
     function warp(uint256 secondsSeed) external {
@@ -408,12 +447,13 @@ contract VaultDepositInvariantTest is VaultSigning {
     }
 
     function targetSelectors() public view returns (FuzzSelector[] memory selectors) {
-        bytes4[] memory actions = new bytes4[](5);
+        bytes4[] memory actions = new bytes4[](6);
         actions[0] = VaultDepositHandler.deposit.selector;
         actions[1] = VaultDepositHandler.donate.selector;
         actions[2] = VaultDepositHandler.release.selector;
         actions[3] = VaultDepositHandler.updateDepositLimits.selector;
         actions[4] = VaultDepositHandler.warp.selector;
+        actions[5] = VaultDepositHandler.executeDepositLimitIncrease.selector;
         selectors = new FuzzSelector[](1);
         selectors[0] = FuzzSelector(address(handler), actions);
     }
@@ -443,6 +483,12 @@ contract VaultDepositInvariantTest is VaultSigning {
     function invariant_depositAcceptanceMatchesLimits() public view {
         require(!handler.acceptedOutsideLimits(), "deposit outside limits accepted");
         require(!handler.rejectedWithinLimits(), "deposit within limits rejected");
+    }
+
+    /// Deposit limits never rise in the same call that approves them, nor
+    /// before `limitIncreaseDelay` has passed since the approval.
+    function invariant_depositLimitIncreasesWaitForDelay() public view {
+        require(!handler.raisedWithoutDelay(), "deposit limit raised without delay");
     }
 
     /// Custody conservation and nonce accounting across the whole sequence.

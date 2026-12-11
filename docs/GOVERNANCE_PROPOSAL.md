@@ -1,34 +1,79 @@
 # Bridge governance options
 
-> **Proposal: not implemented, requires owner decision.**
-> Nothing in this document describes current contract behavior. The contracts
-> in this repository do not contain any of these mechanisms. Current behavior
-> is documented in [`BRIDGE_VAULT.md`](BRIDGE_VAULT.md) and
+> **Partly implemented.** Option 1 (delayed limit increases, extended to
+> guardian changes), delayed vault signer rotations and a recovery path for
+> lost signer keys (option 3, vault part) are now in `CronosBridgeVault`; the vault is not yet deployed on Cronos
+> mainnet. Options 2 and 4 and the escrow part of option 3 remain proposals
+> that require an owner decision. Current behavior is documented in
+> [`BRIDGE_VAULT.md`](BRIDGE_VAULT.md) and
 > [`BOOTSTRAP_ESCROW.md`](BOOTSTRAP_ESCROW.md).
 
 ## Current state
 
-In `CronosBridgeVault`, the guardian can only pause. The same 2-of-3 signer
-quorum that approves releases also approves every control action (resume,
-signer rotation, release limits, deposit limits, guardian change and
-foreign-token rescue), and each action takes effect in the transaction that
-executes it. A compromised quorum can therefore replace the guardian, raise
-limits, resume and release in a short sequence of transactions. The limits
-bound the rate of loss only as long as that quorum does not raise them.
+In `CronosBridgeVault`, the same 2-of-3 signer quorum that approves releases
+also approves every control action (resume, signer rotation, release limits,
+deposit limits, guardian change and foreign-token rescue). Since the audit
+fixes:
+
+- limit increases, guardian changes, signer rotations and quorum resumes are
+  queued for `limitIncreaseDelay` (constructor value, at least 3 days on
+  mainnet) and executed by anyone afterwards; decreases and rescue stay
+  immediate; the guardian can lift its own pause at once (`unpause`) and
+  cancel a queued limit increase, rotation or resume, but not its own
+  replacement; the recovery admin can cancel every kind, including a
+  guardian change (cancel-only), at most once per kind every
+  `2 * limitIncreaseDelay`; a new guardian starts with no pending increase
+  or resume; a queued rotation and a queued guardian change are independent;
+- on Cronos mainnet the constructor enforces `limitIncreaseDelay >= 3 days`
+  and `recoveryDelay >= 7 days`, so that the recovery admin's own 48-hour
+  timelock delay is shorter than both;
+- the immutable `recoveryAdmin` (the XTC timelock) can propose a new signer
+  set and guardian that become executable after `recoveryDelay` (30 days in
+  production); the current quorum can veto it except while the guardian holds
+  the pause, a veto or a guardian cancel bars new proposals for
+  `recoveryDelay`, the guardian can cancel at most one proposal per
+  `2 * recoveryDelay + limitIncreaseDelay` (reset when the
+  guardian changes), rotations and guardian changes cannot execute while a
+  recovery is under way during a guardian pause, and the recovery admin has
+  no other power beyond rate-limited cancels;
+- the guardian, the signers and the recovery admin are always distinct;
+- `maxDepositAmount <= maxReleaseAmount`, and an unsettled deposit is
+  refunded with an ordinary release under `refundBurnId(depositId)`;
+- each step (applied, queued, executed, cancelled with a reason) has its own
+  event, and the queue views report whether an entry is executable.
+
+Stolen keys are contained, not prevented. A compromised quorum can no longer
+raise limits, replace the guardian or rotate the signers in the same block as
+a release: the guardian and the recovery admin have the whole delay to
+cancel, and the guardian can pause. Replacing the guardian first does not
+help: the recovery admin can cancel the change, and any increase restarts a
+full delay under the new guardian. Once the guardian pauses, the stolen
+quorum can neither lift the pause (its resume waits and is cancelled) nor
+veto the recovery that replaces it. Before the pause it can release up to the
+limits in force. The guardian and the recovery admin together could replace
+the signers, so they must stay separate parties, and no Safe owner behind the
+recovery admin may be a bridge signer key. The
+pause deliberately stops deposits and releases together (see
+`BRIDGE_VAULT.md`, Pause scope).
 
 In `CronosBootstrapEscrow`, the three decision signers are immutable. The
 180-day timeout refund guarantees that the reserve can leave, but only to the
 fixed refund recipient.
 
-The vault is not upgradeable, so any of the options below applies only to a
-new deployment and changes its constructor and control interface. The
+The vault is not upgradeable, so any of the remaining options applies only to
+a new deployment and changes its constructor and control interface. The
 off-chain relayer depends on the release signature, the `Deposited` event and
-the existing control encodings; options should add new actions rather than
-change existing ones.
+the existing control encodings; the implemented changes kept all three and
+added one action (`CANCEL_RECOVERY`), but changed the events and the meaning
+of `rotateSigners` and `changeGuardian` (queued); further options should
+also add rather than change.
 
 ## Options
 
-### 1. Delay before limit increases take effect
+### 1. Delay before limit increases take effect (implemented)
+
+Implemented as described below, with the guardian change delayed too and a
+per-deployment delay. Kept for the record of the trade-offs.
 
 Increases to release or deposit limits are queued for a fixed delay (for
 example 48 hours, matching the XTC timelock) and executed by anyone after it;
@@ -59,12 +104,14 @@ keep the ability to lower limits.
 
 ### 3. Signer rotation
 
-Today a vault rotation needs approval from the current quorum and is
-immediate; escrow signers cannot be rotated at all.
+A vault rotation by the current quorum now waits `limitIncreaseDelay` and the
+guardian can cancel it (implemented). When the quorum is lost, the recovery
+admin's delayed rotation (implemented) restores it; escrow signers cannot be
+rotated at all.
 
-- Delay rotations in the vault: protects against a quorum handing control to
-  new keys instantly, but slows the response when one key is known to be
-  compromised (the two honest signers would want to rotate at once).
+- Delay rotations in the vault (implemented): protects against a quorum
+  handing control to new keys instantly, at the cost of slowing the response
+  when one key is known to be compromised; the guardian can pause meanwhile.
 - Require an independent role (option 2) to co-approve rotations: limits a
   compromised quorum, but makes recovery depend on that role.
 - Escrow rotation: adding a quorum-approved rotation to a future escrow would
@@ -76,12 +123,10 @@ immediate; escrow signers cannot be rotated at all.
 
 ### 4. Resume after pause
 
-Today `resume` needs the same quorum and is immediate.
+Implemented: a quorum `resume` is queued for `limitIncreaseDelay` and can be
+cancelled by the guardian and the recovery admin; the guardian lifts its own
+pause at once, so a false alarm costs no delay. Remaining options:
 
-- Delay `resume` (for example 24 to 48 hours): a compromised quorum cannot
-  unpause and release at once after the guardian has paused; the guardian
-  could also be allowed to cancel a pending resume.
-- Against: lengthens every legitimate outage, including false alarms.
 - Require an independent role to co-approve `resume`: stronger, with the same
   availability cost as option 2.
 - Keep releases paused but allow deposits (or the reverse) after a partial
@@ -89,7 +134,7 @@ Today `resume` needs the same quorum and is immediate.
 
 ## Decision needed
 
-The owner should decide which, if any, of these options a future deployment
-should include, the delay values, and which existing key set (if any) holds a
-separate role. Each choice needs its own design review, tests and relayer
+For the mainnet vault the owner should confirm the delay values and the
+recovery admin, and decide whether option 2 should also be included,
+and which existing key set (if any) holds a separate role. Each choice needs its own design review, tests and relayer
 changes before implementation.

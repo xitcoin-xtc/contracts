@@ -31,6 +31,20 @@ function amount(value, label) {
   return result;
 }
 
+const MAX_DELAY_SECONDS = 365n * 24n * 3600n;
+
+function delay(value, label) {
+  const text = String(value ?? '').trim();
+  if (!/^[1-9][0-9]*$/.test(text)) {
+    throw new Error(`${label} must be a positive whole number of seconds`);
+  }
+  const result = BigInt(text);
+  if (result > MAX_DELAY_SECONDS) {
+    throw new Error(`${label} must not exceed 365 days`);
+  }
+  return result;
+}
+
 export function validateCronosTestnetPlan(input) {
   if (!input || typeof input !== 'object') {
     throw new Error('Cronos testnet deployment plan is required');
@@ -65,6 +79,32 @@ export function validateCronosTestnetPlan(input) {
   if (maxDepositAmount > maxLockedAmount) {
     throw new Error('maximum deposit amount must not exceed the maximum locked amount');
   }
+  if (maxDepositAmount > maxReleaseAmount) {
+    throw new Error('maximum deposit amount must not exceed the maximum release amount');
+  }
+  const limitIncreaseDelay = delay(input.limitIncreaseDelay, 'limit increase delay');
+  const recoveryAdmin = address(input.recoveryAdmin, 'recovery admin');
+  if (signers.some((value) => value.toLowerCase() === recoveryAdmin.toLowerCase())) {
+    throw new Error('recovery admin must be separate from the testnet signers');
+  }
+  if (recoveryAdmin.toLowerCase() === guardian.toLowerCase()) {
+    throw new Error('recovery admin must be separate from the guardian');
+  }
+  const recoveryDelay = delay(input.recoveryDelay, 'recovery delay');
+  if (recoveryDelay < limitIncreaseDelay) {
+    throw new Error('recovery delay must not be shorter than the limit increase delay');
+  }
+  // Execution delay of the recovery admin itself (0 for a plain account, the
+  // minimum delay of a timelock). Its cancellations and proposals only work
+  // if it can act within the vault's delays.
+  const adminDelayText = String(input.recoveryAdminDelay ?? '0').trim();
+  if (!/^(?:0|[1-9][0-9]*)$/.test(adminDelayText)) {
+    throw new Error('recovery admin delay must be a whole number of seconds');
+  }
+  const recoveryAdminDelay = BigInt(adminDelayText);
+  if (recoveryAdminDelay >= limitIncreaseDelay) {
+    throw new Error('recovery admin delay must be shorter than the limit increase delay');
+  }
   return Object.freeze({
     chainId,
     routeLabel: TESTNET_ROUTE_LABEL,
@@ -77,6 +117,10 @@ export function validateCronosTestnetPlan(input) {
     dailyReleaseLimit,
     maxDepositAmount,
     dailyDepositLimit,
-    maxLockedAmount
+    maxLockedAmount,
+    limitIncreaseDelay,
+    recoveryAdmin,
+    recoveryDelay,
+    recoveryAdminDelay
   });
 }

@@ -21,7 +21,8 @@ abstract contract VaultAttackFixture is BridgeTestBase {
     function _deployVault(IERC20 asset) internal returns (CronosBridgeVault) {
         return new CronosBridgeVault(
             asset, ROUTE, [vm.addr(1), vm.addr(2), vm.addr(3)], GUARDIAN,
-            10_000, 100_000, 10_000, 100_000, 2_000_000, false
+            10_000, 100_000, 10_000, 100_000, 2_000_000, false,
+            CronosBridgeVault.GovernanceConfig(1 hours, address(0x7EC0), 30 days)
         );
     }
 
@@ -271,7 +272,7 @@ contract VaultSignatureAttackTest is VaultAttackFixture {
         uint256 keptB = dropped == 3 ? 2 : 3;
         uint256 newcomer = 4 + (keptSeed % 3);
         address[3] memory rotated = [vm.addr(keptA), vm.addr(keptB), vm.addr(newcomer)];
-        uint256 maximum = _bound(limitSeed, 1, 10_000);
+        uint256 maximum = _bound(limitSeed, 10_000, 100_000);
         bytes32 limitsPayload = keccak256(abi.encode(maximum, uint256(100_000)));
 
         // Pre-signed under signer set 1: a limit change for nonce 1 and a release.
@@ -283,6 +284,9 @@ contract VaultSignatureAttackTest is VaultAttackFixture {
             vault, vault.ACTION_ROTATE_SIGNERS(), keccak256(abi.encode(rotated)), 0
         ));
         vault.rotateSigners(rotated, 0, FAR_DEADLINE, rotation);
+        require(vault.signerSetVersion() == 1, "rotation queued, not applied");
+        vm.warp(START + 1 hours);
+        vault.executeSignerRotation(0);
         require(vault.signerSetVersion() == 2 && vault.governanceNonce() == 1, "rotation applied");
         require(!vault.isSigner(vm.addr(dropped)) && vault.isSigner(vm.addr(newcomer)), "signer flags");
 
@@ -308,14 +312,26 @@ contract VaultSignatureAttackTest is VaultAttackFixture {
         // Fresh approvals from the new set work.
         bytes[] memory fresh = _sign2(keptB, newcomer, _controlDigest(vault, vault.ACTION_UPDATE_LIMITS(), limitsPayload, 1));
         vault.updateLimits(maximum, 100_000, 1, FAR_DEADLINE, fresh);
-        require(vault.maxReleaseAmount() == maximum && vault.governanceNonce() == 2, "fresh control");
+        (uint256 queuedMaximum, , uint256 queuedNonce, , ) = vault.queuedReleaseLimits();
+        require(
+            vault.governanceNonce() == 2 &&
+                (vault.maxReleaseAmount() == maximum || (queuedMaximum == maximum && queuedNonce == 1)),
+            "fresh control"
+        );
     }
 
     /// Two vaults with the same signers, nonce and parameters: an approval for
     /// one never executes on the other. The same holds after a chain ID change.
     function testFuzz_controlNeverCrossesVaultsOrChains(address newGuardianSeed, uint64 otherChain) public {
         address newGuardian = newGuardianSeed;
-        if (newGuardian == address(0) || newGuardian == vault.DEAD_ADDRESS()) newGuardian = address(0x6A01);
+        if (
+            newGuardian == address(0) ||
+            newGuardian == vault.DEAD_ADDRESS() ||
+            newGuardian == address(vault) ||
+            newGuardian == address(token) ||
+            newGuardian == GUARDIAN ||
+            vault.isSigner(newGuardian)
+        ) newGuardian = address(0x6A01);
         CronosBridgeVault twin = _deployVault(token);
         bytes32 payload = keccak256(abi.encode(newGuardian));
         bytes[] memory forTwin = _sign2(1, 2, _controlDigest(twin, twin.ACTION_CHANGE_GUARDIAN(), payload, 0));
@@ -353,6 +369,151 @@ contract VaultSignatureAttackTest is VaultAttackFixture {
         require(!ok, "deposit while paused");
         require(token.balanceOf(address(this)) == amount && vault.depositNonce() == 0, "deposit state");
         _requireUntouched(vault, token, burn, LIQUIDITY);
+    }
+}
+
+/// Recovery path for lost signer keys: timing, cancellation and the limits of
+/// the recovery admin's power.
+contract VaultRecoveryTest is VaultAttackFixture {
+    address internal constant RECOVERY_ADMIN = address(0x7EC0);
+    uint256 internal constant RECOVERY_DELAY = 30 days;
+
+    MockERC20 internal token;
+    CronosBridgeVault internal vault;
+
+    function setUp() public {
+        vm.warp(START);
+        token = new MockERC20("Synthetic", "TEST");
+        vault = _deployVault(token);
+        token.mint(address(vault), LIQUIDITY);
+    }
+
+    address internal constant NEW_GUARDIAN = address(0x6A0F);
+
+    function _newSigners() internal returns (address[3] memory) {
+        return [vm.addr(4), vm.addr(5), vm.addr(6)];
+    }
+
+    /// A proposal executes exactly inside [delay, delay + grace period].
+    function testFuzz_recoveryExecutesOnlyInsideItsWindow(uint256 waitSeed) public {
+        uint256 wait = _bound(waitSeed, 0, 2 * RECOVERY_DELAY);
+        address[3] memory newSigners = _newSigners();
+        vm.prank(RECOVERY_ADMIN);
+        vault.proposeRecoveryRotation(newSigners, NEW_GUARDIAN);
+
+        vm.warp(START + wait);
+        bool inside = wait >= RECOVERY_DELAY && wait <= RECOVERY_DELAY + vault.QUEUE_GRACE_PERIOD();
+        (bool ok, bytes4 err) = _try(address(vault), abi.encodeCall(vault.executeRecoveryRotation, (1)));
+        require(ok == inside, "execution window");
+        if (ok) {
+            require(vault.signerSetVersion() == 2 && vault.isSigner(newSigners[0]), "rotated");
+            require(vault.guardian() == NEW_GUARDIAN, "guardian replaced");
+            require(!vault.isSigner(vm.addr(1)) && vault.governanceNonce() == 0, "old set retired, nonce kept");
+        } else {
+            require(
+                err == CronosBridgeVault.QueueDelayNotElapsed.selector ||
+                    err == CronosBridgeVault.QueuedActionExpired.selector,
+                "timing error"
+            );
+            require(vault.signerSetVersion() == 1 && vault.isSigner(vm.addr(1)), "unchanged");
+        }
+    }
+
+    /// Apart from proposing a recovery and cancelling queued actions, the
+    /// recovery admin cannot release, pause, change limits or the guardian,
+    /// rescue tokens or execute anything early.
+    function testFuzz_recoveryAdminHasNoOtherPower(uint256 burnSeed, uint256 amountSeed) public {
+        bytes32 burn = _burn(burnSeed);
+        uint256 amount = _amount(amountSeed);
+        bytes[] memory none = new bytes[](0);
+        bytes[] memory selfSigned = new bytes[](2);
+        selfSigned[0] = _sign(0x7EC0, _releaseDigest(vault, burn, RECIPIENT, amount));
+        selfSigned[1] = selfSigned[0];
+
+        bytes[12] memory calls = [
+            _releaseCall(vault, burn, RECIPIENT, amount, none),
+            _releaseCall(vault, burn, RECIPIENT, amount, selfSigned),
+            abi.encodeCall(vault.pause, ()),
+            abi.encodeCall(vault.updateLimits, (amount * 100, amount * 100, 0, FAR_DEADLINE, none)),
+            abi.encodeCall(vault.updateDepositLimits, (amount, amount, amount, 0, FAR_DEADLINE, none)),
+            abi.encodeCall(vault.changeGuardian, (RECOVERY_ADMIN, 0, FAR_DEADLINE, none)),
+            abi.encodeCall(vault.rescueForeignToken, (IERC20(address(0xF0)), RECOVERY_ADMIN, amount, 0, FAR_DEADLINE, none)),
+            abi.encodeCall(vault.cancelLimitIncrease, ()),
+            abi.encodeCall(vault.executeLimitIncrease, (0)),
+            abi.encodeCall(vault.rotateSigners, (_newSigners(), 0, FAR_DEADLINE, none)),
+            abi.encodeCall(vault.cancelSignerRotation, ()),
+            abi.encodeCall(vault.vetoRecoveryRotation, (1, 0, FAR_DEADLINE, none))
+        ];
+        for (uint256 i; i < calls.length; ++i) {
+            (bool ok, ) = _tryAs(RECOVERY_ADMIN, address(vault), calls[i]);
+            require(!ok, "recovery admin call accepted");
+        }
+        _requireUntouched(vault, token, burn, LIQUIDITY);
+        require(vault.maxReleaseAmount() == 10_000 && vault.guardian() == GUARDIAN, "settings changed");
+        require(vault.governanceNonce() == 0 && !vault.paused(), "governance changed");
+    }
+
+    /// On Cronos mainnet the constructor enforces minimum delays; elsewhere any
+    /// non-zero delay is accepted.
+    function testFuzz_mainnetMinimumDelays(uint256 limitSeed, uint256 recoverySeed) public {
+        uint256 limitDelay = _bound(limitSeed, 1, 10 days);
+        uint256 recoveryDelay = _bound(recoverySeed, limitDelay, 30 days);
+        bool valid = limitDelay >= 3 days && recoveryDelay >= 7 days;
+        uint256 originalChain = block.chainid;
+        vm.chainId(25);
+        (bool ok, bytes4 err) = _try(
+            address(this),
+            abi.encodeCall(this.deployWithDelays, (limitDelay, recoveryDelay))
+        );
+        vm.chainId(originalChain);
+        require(ok == valid, "mainnet minimum delays");
+        if (!ok) require(err == CronosBridgeVault.InvalidDelay.selector, "delay error");
+        (ok, ) = _try(address(this), abi.encodeCall(this.deployWithDelays, (limitDelay, recoveryDelay)));
+        require(ok, "other chains accept short delays");
+    }
+
+    function deployWithDelays(uint256 limitDelay, uint256 recoveryDelay) external {
+        new CronosBridgeVault(
+            token, ROUTE, [vm.addr(1), vm.addr(2), vm.addr(3)], GUARDIAN,
+            10_000, 100_000, 10_000, 100_000, 2_000_000, false,
+            CronosBridgeVault.GovernanceConfig(limitDelay, RECOVERY_ADMIN, recoveryDelay)
+        );
+    }
+
+    /// The guardian or the current quorum can cancel; a quorum rotation in
+    /// between voids the proposal.
+    function testFuzz_recoveryCanBeStopped(uint8 howSeed) public {
+        address[3] memory newSigners = _newSigners();
+        vm.prank(RECOVERY_ADMIN);
+        vault.proposeRecoveryRotation(newSigners, NEW_GUARDIAN);
+        uint256 how = howSeed % 3;
+        bytes4 expected;
+        if (how == 0) {
+            vm.prank(GUARDIAN);
+            vault.cancelRecoveryRotation();
+            expected = CronosBridgeVault.NothingQueued.selector;
+        } else if (how == 1) {
+            bytes32 payload = keccak256(abi.encode(uint256(1)));
+            vault.vetoRecoveryRotation(
+                1, 0, FAR_DEADLINE, _sign2(1, 3, _controlDigest(vault, vault.ACTION_CANCEL_RECOVERY(), payload, 0))
+            );
+            expected = CronosBridgeVault.NothingQueued.selector;
+        } else {
+            address[3] memory rotated = [vm.addr(1), vm.addr(2), vm.addr(7)];
+            vault.rotateSigners(
+                rotated,
+                0,
+                FAR_DEADLINE,
+                _sign2(1, 2, _controlDigest(vault, vault.ACTION_ROTATE_SIGNERS(), keccak256(abi.encode(rotated)), 0))
+            );
+            vm.warp(START + 1 hours);
+            vault.executeSignerRotation(0);
+            expected = CronosBridgeVault.NothingQueued.selector;
+        }
+        vm.warp(START + RECOVERY_DELAY);
+        (bool ok, bytes4 err) = _try(address(vault), abi.encodeCall(vault.executeRecoveryRotation, (1)));
+        require(!ok && err == expected, "stopped proposal executed");
+        require(!vault.isSigner(newSigners[0]), "recovery signers configured");
     }
 }
 
