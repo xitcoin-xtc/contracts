@@ -15,6 +15,36 @@
       "deployment_block": 114836052
     },
     "bridge_vault": {
+      "address": "0x69eAc16c379e4b088E17cA5781490d59DEd6114F",
+      "deployment_transaction": "0x10e4affacea5e2cbb6ad65ce25633faf34cd465a95399ba37b60aac3de8143c6",
+      "deployment_block": 133338449,
+      "deployer_nonce": 9,
+      "signer_set_version": "1",
+      "signers": [
+        "0xF54f893fc9b983589d3812a0F1F318d593763E55",
+        "0xD97756eFCeE4190Cfa8493C3B9c1789Caffc4edc",
+        "0xF2a037BA8F0e210F0f1E97eFB4F903C98e9bff2E"
+      ],
+      "guardian": "0x8c88dC1A17e5aaC97C5132D3daeb951e974D8368",
+      "max_release_amount": "1500000000000000000000000000",
+      "daily_release_limit": "1500000000000000000000000000",
+      "max_deposit_amount": "1500000000000000000000000000",
+      "daily_deposit_limit": "1500000000000000000000000000",
+      "max_locked_amount": "5250000000000000000000000000",
+      "limit_increase_delay_seconds": "3600",
+      "recovery_admin": "0x58A4cC32983B6d99873dc55297315F4a57D76928",
+      "recovery_delay_seconds": "7200",
+      "paused_at_deployment": true,
+      "status": {
+        "paused": false,
+        "checked_on": "2026-12-11",
+        "bytecode": "version reviewed on 11/12 (#26): deposit limits, delayed limit increases, guardian changes, signer rotations and resumes, signer recovery, guardian/signer/recovery admin separation, vault and asset refused as recipients",
+        "note": "Limits, signers, guardian, recovery admin and delays read on chain on 2026-12-11. The recovery admin is the deployer account (testnet only)."
+      }
+    }
+  },
+  "previous_bridge_vaults": [
+    {
       "address": "0x1c94273C0b199b139D82da3786C9eCbE189D5919",
       "deployment_transaction": "0x940bbc09d091647e90031159881985d37de5fbc3aa7a0919148c327c600bf568",
       "deployment_block": 114836061,
@@ -29,10 +59,11 @@
       "daily_release_limit": "500000000000000000000",
       "paused_at_deployment": true,
       "status": {
-        "paused": false,
+        "paused": true,
         "checked_on": "2026-12-11",
+        "replaced_by": "0x69eAc16c379e4b088E17cA5781490d59DEd6114F",
         "bytecode": "earlier version: no deposit limits, no delay on limit increases or guardian changes, no signer recovery, no guardian/signer separation, vault and asset accepted as recipients"
       }
     }
-  }
+  ]
 }
