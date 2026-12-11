@@ -285,13 +285,21 @@ tXTC. `BRIDGE_TESTNET_RECOVERY_ADMIN` is required; the delays default to
 delay (0 for a plain account); the plan refuses it unless it is shorter than
 the limit increase delay.
 
-The vault recorded in `deployments/cronos-testnet.json` was deployed from the
-earlier bytecode and predates deposit limits: it has no deposit limits and its
-constructor takes seven arguments. It also predates the canonical-balance check
-in `rescueForeignToken`, and has none of the delays, the recovery path, the
+The vault in service on Cronos testnet is
+`0x69eAc16c379e4b088E17cA5781490d59DEd6114F` (`bridge_vault` in
+`deployments/cronos-testnet.json`): the CREATE address of the deployer at
+nonce 9, deployed on 2026-12-11 from the reviewed bytecode, with the deposit
+limits, the delays, the recovery path, the guardian/signer separation and the
+refusal of the vault and asset as recipients. The `xitcoin-testnet-v2-1`
+chain refuses it and the tXTC token as outbound destinations
+(`xitcoin-bridge-hardening-v3`).
+
+The earlier vault `0x1c94273C0b199b139D82da3786C9eCbE189D5919`
+(`previous_bridge_vaults`) was deployed from the earlier bytecode: no deposit
+limits, a seven-argument constructor, no canonical-balance check in
+`rescueForeignToken`, none of the delays, the recovery path, the
 guardian/signer separation or the refusal of the vault and asset as
-recipients. It stays as it is; testing these features on Cronos testnet
-needs a new, separately reviewed deployment.
+recipients. It is paused, holds no tXTC and is no longer used.
 
 Use `.env.example` as a variable checklist, inject the values from a private
 secret store, provide distinct test-only identities, and run only after an
